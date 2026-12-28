@@ -1,0 +1,64 @@
+from datetime import datetime
+from typing import Any, Dict, List, Literal, Optional
+from pydantic import BaseModel, Field
+
+
+class BotStartIn(BaseModel):
+    bot_slug: str = Field(default="ai-auto-trader", min_length=2, max_length=64)
+    market: str = Field(default="1HZ100V", min_length=2, max_length=32)
+    contract_type: Literal["CALL", "PUT", "DIGITEVEN", "DIGITODD", "DIGITOVER", "DIGITUNDER"] = "CALL"
+    strategy: Literal["martingale", "fixed", "anti_martingale"] = "martingale"
+    stake: float = Field(default=1.0, gt=0)
+    take_profit: float = Field(default=10.0, gt=0)
+    stop_loss: float = Field(default=10.0, gt=0)
+    duration: int = Field(default=5, ge=1, le=15)
+    duration_unit: Literal["t"] = "t"
+    multiplier: float = Field(default=2.1, ge=1.1, le=3.5)
+    max_steps: int = Field(default=5, ge=1, le=10)
+    barrier: Optional[str] = None
+    confirm_real: bool = False
+
+
+class BotSessionOut(BaseModel):
+    id: int
+    account_login_id: str
+    bot_slug: str
+    mode: str
+    market: str
+    status: str
+    stake: float
+    take_profit: float
+    stop_loss: float
+    net_pnl: float
+    trades_count: int
+    wins_count: int
+    started_at: datetime
+    ended_at: Optional[datetime] = None
+    config: Dict[str, Any] = {}
+
+    model_config = {"from_attributes": True}
+
+
+class TradeLogOut(BaseModel):
+    id: int
+    session_id: Optional[int] = None
+    deriv_contract_id: Optional[str] = None
+    market: str
+    contract_type: str
+    buy_price: float
+    payout: float
+    profit: float
+    status: str
+    executed_at: datetime
+    settled_at: Optional[datetime] = None
+
+    model_config = {"from_attributes": True}
+
+
+class TradeSummaryOut(BaseModel):
+    total_trades: int
+    wins: int
+    losses: int
+    win_rate: float
+    net_pnl: float
+    trades: List[TradeLogOut]

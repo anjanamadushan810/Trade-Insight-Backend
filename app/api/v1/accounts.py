@@ -11,6 +11,7 @@ from app.core.deps import get_current_user
 from app.core.security import decrypt_secret
 from app.models.domain import User
 from app.schemas.auth import DerivAccountOut, DerivOAuthLinkIn, UserProfileOut
+from app.services.bot_engine import bot_engine
 from app.services.deriv_server_client import fetch_deriv_balance_snapshot
 from app.ws.connection_manager import ws_manager
 
@@ -44,7 +45,7 @@ async def switch_account(
     token_plain = decrypt_secret(target.encrypted_oauth_token)
     is_sandbox = token_plain.startswith("sandbox-")
     if is_sandbox:
-        balance_val = 10000.00 if target.account_type == "demo" else 250.00
+        balance_val = bot_engine.get_sandbox_balance(target.login_id, target.account_type)
         needs_re = target.needs_reconnect
     else:
         try:

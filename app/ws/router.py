@@ -7,7 +7,8 @@ from sqlalchemy.orm import selectinload
 
 from app.core.database import AsyncSessionLocal
 from app.core.security import decode_jwt_token, decrypt_secret
-from app.models.domain import DerivAccount, User
+from app.models.domain import BotSession, DerivAccount, User
+from app.services.bot_engine import bot_engine
 from app.services.deriv_server_client import fetch_deriv_balance_snapshot, fetch_deriv_proposal
 from app.ws.connection_manager import ws_manager
 
@@ -59,7 +60,7 @@ async def ws_positions(
         if acc:
             token_plain = decrypt_secret(acc.encrypted_oauth_token)
             if token_plain.startswith("sandbox-"):
-                balance_val = 10000.00 if acc.account_type == "demo" else 250.00
+                balance_val = bot_engine.get_sandbox_balance(acc.login_id, acc.account_type)
                 await websocket.send_json(
                     {
                         "type": "account_snapshot",
@@ -197,3 +198,51 @@ async def ws_proposal(
                         await websocket.send_json({"type": "error", "message": str(exc)})
     except WebSocketDisconnect:
         ws_manager.disconnect("proposal", user.id, websocket)
+
+
+@router.websocket("/ws/bots")
+async def ws_bots(
+    websocket: WebSocket,
+    access_token: Optional[str] = Query(default=None),
+) -> None:
+    """Tier-B authenticated stream for real-time bot status, stake step, and trade fills."""
+    user = await _authenticate_ws(websocket, access_token)
+    if not user:
+        return
+
+    await ws_manager.connect("bots", user.id, websocket)
+    try:
+        sid = bot_engine.get_active_session_id(user.id)
+        if sid is not None:
+            async with AsyncSessionLocal() as db:
+                row = (
+                    await db.execute(select(BotSession).where(BotSession.id == sid))
+                ).scalar_one_or_none()
+            if row:
+                await websocket.send_json(
+                    {
+                        "type": "bot_status",
+                        "session_id": row.id,
+                        "bot_slug": row.bot_slug,
+                        "market": row.market,
+                        "status": row.status,
+                        "base_stake": row.stake,
+                        "current_stake": row.stake,
+                        "step": 0,
+                        "take_profit": row.take_profit,
+                        "stop_loss": row.stop_loss,
+                        "net_pnl": round(row.net_pnl, 2),
+                        "trades_count": row.trades_count,
+                        "wins_count": row.wins_count,
+                        "last_trade": None,
+                    }
+                )
+
+        while True:
+            msg = await websocket.receive_json()
+            if msg.get("type") == "ping":
+                await websocket.send_json(
+                    {"type": "pong", "ts": datetime.now(timezone.utc).isoformat()}
+                )
+    except WebSocketDisconnect:
+        ws_manager.disconnect("bots", user.id, websocket)

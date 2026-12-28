@@ -1,0 +1,121 @@
+import json
+from typing import List, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.database import get_db
+from app.core.deps import get_current_user
+from app.models.domain import BotSession, DerivAccount, SiteSetting, User
+from app.schemas.trading import BotSessionOut, BotStartIn
+from app.services.bot_engine import bot_engine
+from app.services.risk_guard import validate_bot_launch
+
+router = APIRouter(prefix="/bots", tags=["bots"])
+
+
+def _to_session_out(row: BotSession) -> BotSessionOut:
+    try:
+        cfg = json.loads(row.config_json or "{}")
+    except json.JSONDecodeError:
+        cfg = {}
+    return BotSessionOut(
+        id=row.id,
+        account_login_id=row.account_login_id,
+        bot_slug=row.bot_slug,
+        mode=row.mode,
+        market=row.market,
+        status=row.status,
+        stake=row.stake,
+        take_profit=row.take_profit,
+        stop_loss=row.stop_loss,
+        net_pnl=round(row.net_pnl, 2),
+        trades_count=row.trades_count,
+        wins_count=row.wins_count,
+        started_at=row.started_at,
+        ended_at=row.ended_at,
+        config=cfg,
+    )
+
+
+def _get_active_account(user: User) -> Optional[DerivAccount]:
+    for acc in user.accounts:
+        if acc.is_active:
+            return acc
+    return user.accounts[0] if user.accounts else None
+
+
+@router.post("/start", response_model=BotSessionOut)
+async def start_bot(
+    payload: BotStartIn,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> BotSessionOut:
+    acc = _get_active_account(user)
+    if not acc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No linked Deriv account found.",
+        )
+
+    max_stake_setting = (
+        await db.execute(select(SiteSetting).where(SiteSetting.key == "max_stake"))
+    ).scalar_one_or_none()
+    max_stake = float(max_stake_setting.value) if max_stake_setting else 500.0
+
+    validate_bot_launch(payload, account_type=acc.account_type, max_stake=max_stake)
+
+    try:
+        row = await bot_engine.start_session(user=user, account=acc, config=payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+    return _to_session_out(row)
+
+
+@router.post("/{session_id}/stop", response_model=BotSessionOut)
+async def stop_bot(
+    session_id: int,
+    user: User = Depends(get_current_user),
+) -> BotSessionOut:
+    row = await bot_engine.stop_session(session_id=session_id, user_id=user.id)
+    if not row:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Bot session not found",
+        )
+    return _to_session_out(row)
+
+
+@router.get("/active", response_model=Optional[BotSessionOut])
+async def get_active_bot(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> Optional[BotSessionOut]:
+    sid = bot_engine.get_active_session_id(user.id)
+    if sid is None:
+        return None
+    row = (
+        await db.execute(
+            select(BotSession).where(BotSession.id == sid, BotSession.user_id == user.id)
+        )
+    ).scalar_one_or_none()
+    return _to_session_out(row) if row else None
+
+
+@router.get("/sessions", response_model=List[BotSessionOut])
+async def list_bot_sessions(
+    limit: int = 15,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> List[BotSessionOut]:
+    rows = (
+        await db.execute(
+            select(BotSession)
+            .where(BotSession.user_id == user.id)
+            .order_by(BotSession.id.desc())
+            .limit(min(50, max(1, limit)))
+        )
+    ).scalars().all()
+    return [_to_session_out(r) for r in rows]
