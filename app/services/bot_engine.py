@@ -31,6 +31,44 @@ class BotEngine:
             self._sandbox_balances[login_id] = 10000.00 if account_type == "demo" else 250.00
         return self._sandbox_balances[login_id]
 
+    def credit_sandbox_balance(self, login_id: str, account_type: str, delta: float) -> float:
+        current = self.get_sandbox_balance(login_id, account_type)
+        updated = round(current + delta, 2)
+        self._sandbox_balances[login_id] = updated
+        return updated
+
+    def simulate_contract_outcome(
+        self,
+        contract_type: str,
+        stake: float,
+        barrier: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Realistic probability & payout simulation for Dev Sandbox mode."""
+        b = int(barrier) if (barrier is not None and barrier.isdigit()) else 5
+        if contract_type == "DIGITDIFF":
+            win_prob, mult = 0.90, 1.09
+        elif contract_type == "DIGITMATCH":
+            win_prob, mult = 0.10, 9.80
+        elif contract_type == "DIGITOVER":
+            win_prob = max(0.10, (9 - b) / 10.0)
+            mult = round(0.95 / win_prob, 2)
+        elif contract_type == "DIGITUNDER":
+            win_prob = max(0.10, b / 10.0)
+            mult = round(0.95 / win_prob, 2)
+        else:
+            win_prob, mult = 0.52, 1.95
+
+        won = random.random() < win_prob
+        payout = round(stake * mult, 2) if won else 0.0
+        profit = round(payout - stake, 2) if won else round(-stake, 2)
+        return {
+            "contract_id": f"SBX{random.randint(10000000, 99999999)}",
+            "buy_price": round(stake, 2),
+            "payout": payout,
+            "profit": profit,
+            "status": "won" if won else "lost",
+        }
+
     def get_active_session_id(self, user_id: int) -> Optional[int]:
         sid = self._user_active.get(user_id)
         if sid is not None and sid in self._tasks and not self._tasks[sid].done():
@@ -211,18 +249,12 @@ class BotEngine:
                 )
 
                 if is_sandbox:
-                    await asyncio.sleep(1.3)
-                    won = random.random() < 0.54
-                    payout = round(current_stake * 1.95, 2) if won else 0.0
-                    profit = round(payout - current_stake, 2) if won else round(-current_stake, 2)
-                    contract_id = f"SBX{random.randint(10000000, 99999999)}"
-                    trade_result = {
-                        "contract_id": contract_id,
-                        "buy_price": current_stake,
-                        "payout": payout,
-                        "profit": profit,
-                        "status": "won" if won else "lost",
-                    }
+                    await asyncio.sleep(1.1)
+                    trade_result = self.simulate_contract_outcome(
+                        contract_type=config.contract_type,
+                        stake=current_stake,
+                        barrier=config.barrier,
+                    )
                 else:
                     trade_result = await execute_deriv_contract(
                         oauth_token=token_plain,

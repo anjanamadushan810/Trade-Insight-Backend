@@ -1,8 +1,18 @@
 from fastapi import HTTPException, status
 
-from app.schemas.trading import BotStartIn
+from app.schemas.trading import BotStartIn, InstantTradeIn
 
 ALLOWED_MARKETS = {"1HZ100V", "1HZ75V", "1HZ50V", "1HZ25V", "1HZ10V", "R_100", "R_75", "R_50", "R_25", "R_10"}
+BARRIER_CONTRACTS = {"DIGITOVER", "DIGITUNDER", "DIGITMATCH", "DIGITDIFF"}
+
+
+def _validate_barrier(contract_type: str, barrier: str | None) -> None:
+    if contract_type in BARRIER_CONTRACTS:
+        if barrier is None or not barrier.isdigit() or not (0 <= int(barrier) <= 9):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Contract '{contract_type}' requires a digit barrier between 0 and 9.",
+            )
 
 
 def validate_bot_launch(
@@ -27,10 +37,36 @@ def validate_bot_launch(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Stop Loss must be greater than or equal to Base Stake.",
         )
+    _validate_barrier(payload.contract_type, payload.barrier)
     if account_type == "real" and not payload.confirm_real:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Real-account confirmation required before starting automated trading.",
+        )
+
+
+def validate_instant_trade(
+    payload: InstantTradeIn,
+    account_type: str,
+    min_stake: float = 0.35,
+    max_stake: float = 500.0,
+) -> None:
+    """Enforce server-side guardrails on single-click instant trades."""
+    if payload.market not in ALLOWED_MARKETS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported market '{payload.market}'.",
+        )
+    if payload.stake < min_stake or payload.stake > max_stake:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Stake must be between {min_stake:.2f} and {max_stake:.2f}.",
+        )
+    _validate_barrier(payload.contract_type, payload.barrier)
+    if account_type == "real" and not payload.confirm_real:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Real-account confirmation required before placing a live trade.",
         )
 
 

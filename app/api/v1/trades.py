@@ -1,17 +1,121 @@
+import asyncio
 import csv
 import io
+from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.core.deps import get_current_user
-from app.models.domain import TradeLog, User
-from app.schemas.trading import TradeLogOut, TradeSummaryOut
+from app.core.security import decrypt_secret
+from app.models.domain import DerivAccount, SiteSetting, TradeLog, User
+from app.schemas.trading import InstantTradeIn, TradeLogOut, TradeSummaryOut
+from app.services.bot_engine import bot_engine
+from app.services.deriv_server_client import execute_deriv_contract
+from app.services.risk_guard import validate_instant_trade
+from app.ws.connection_manager import ws_manager
 
 router = APIRouter(prefix="/trades", tags=["trades"])
+
+
+def _active_account(user: User) -> DerivAccount | None:
+    for acc in user.accounts:
+        if acc.is_active:
+            return acc
+    return user.accounts[0] if user.accounts else None
+
+
+@router.post("/execute", response_model=TradeLogOut)
+async def execute_instant_trade(
+    payload: InstantTradeIn,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> TradeLogOut:
+    """Execute a single instant trade from Digit Pulse, Tick Radar, or manual pads."""
+    acc = _active_account(user)
+    if not acc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No linked Deriv account found.",
+        )
+
+    max_stake_setting = (
+        await db.execute(select(SiteSetting).where(SiteSetting.key == "max_stake"))
+    ).scalar_one_or_none()
+    max_stake = float(max_stake_setting.value) if max_stake_setting else 500.0
+    validate_instant_trade(payload, account_type=acc.account_type, max_stake=max_stake)
+
+    token_plain = decrypt_secret(acc.encrypted_oauth_token)
+    is_sandbox = token_plain.startswith("sandbox-")
+
+    if is_sandbox:
+        await asyncio.sleep(0.35)
+        result = bot_engine.simulate_contract_outcome(
+            contract_type=payload.contract_type,
+            stake=payload.stake,
+            barrier=payload.barrier,
+        )
+    else:
+        try:
+            result = await execute_deriv_contract(
+                oauth_token=token_plain,
+                symbol=payload.market,
+                contract_type=payload.contract_type,
+                amount=payload.stake,
+                duration=payload.duration,
+                duration_unit=payload.duration_unit,
+                currency=acc.currency,
+                barrier=payload.barrier,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+    trade_row = TradeLog(
+        session_id=None,
+        user_id=user.id,
+        deriv_contract_id=str(result["contract_id"]),
+        market=payload.market,
+        contract_type=payload.contract_type,
+        buy_price=float(result["buy_price"]),
+        payout=float(result["payout"]),
+        profit=float(result["profit"]),
+        status=result["status"],
+        settled_at=datetime.now(timezone.utc),
+    )
+    db.add(trade_row)
+    await db.commit()
+    await db.refresh(trade_row)
+
+    if is_sandbox:
+        new_bal = bot_engine.credit_sandbox_balance(
+            acc.login_id, acc.account_type, float(result["profit"])
+        )
+        await ws_manager.send_user_event(
+            "positions",
+            user.id,
+            {
+                "type": "account_snapshot",
+                "login_id": acc.login_id,
+                "account_type": acc.account_type,
+                "currency": acc.currency,
+                "balance": new_bal,
+                "needs_reconnect": False,
+                "sandbox": True,
+            },
+        )
+
+    won = result["status"] == "won"
+    await ws_manager.emit_console_log(
+        user.id,
+        f"Instant {'WON' if won else 'LOST'} #{result['contract_id']} ({payload.market} · {payload.contract_type}) · {float(result['profit']):+.2f} {acc.currency}",
+        level="success" if won else "warn",
+        category="trades",
+    )
+
+    return TradeLogOut.model_validate(trade_row)
 
 
 @router.get("", response_model=TradeSummaryOut)

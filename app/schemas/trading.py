@@ -3,10 +3,22 @@ from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
 
 
+ContractTypeLiteral = Literal[
+    "CALL",
+    "PUT",
+    "DIGITEVEN",
+    "DIGITODD",
+    "DIGITOVER",
+    "DIGITUNDER",
+    "DIGITMATCH",
+    "DIGITDIFF",
+]
+
+
 class BotStartIn(BaseModel):
     bot_slug: str = Field(default="ai-auto-trader", min_length=2, max_length=64)
     market: str = Field(default="1HZ100V", min_length=2, max_length=32)
-    contract_type: Literal["CALL", "PUT", "DIGITEVEN", "DIGITODD", "DIGITOVER", "DIGITUNDER"] = "CALL"
+    contract_type: ContractTypeLiteral = "CALL"
     strategy: Literal["martingale", "fixed", "anti_martingale"] = "martingale"
     stake: float = Field(default=1.0, gt=0)
     take_profit: float = Field(default=10.0, gt=0)
@@ -15,6 +27,16 @@ class BotStartIn(BaseModel):
     duration_unit: Literal["t"] = "t"
     multiplier: float = Field(default=2.1, ge=1.1, le=3.5)
     max_steps: int = Field(default=5, ge=1, le=10)
+    barrier: Optional[str] = None
+    confirm_real: bool = False
+
+
+class InstantTradeIn(BaseModel):
+    market: str = Field(default="1HZ100V", min_length=2, max_length=32)
+    contract_type: ContractTypeLiteral
+    stake: float = Field(default=1.0, gt=0)
+    duration: int = Field(default=1, ge=1, le=15)
+    duration_unit: Literal["t"] = "t"
     barrier: Optional[str] = None
     confirm_real: bool = False
 
