@@ -3,10 +3,11 @@ from contextlib import asynccontextmanager
 from fastapi import APIRouter, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.v1 import admin_stub, platform
+from app.api.v1 import accounts, admin_stub, auth, deriv_oauth, platform
 from app.core.config import get_settings
 from app.core.database import AsyncSessionLocal, Base, engine
 from app.core.seed import seed_initial_data
+from app.ws.router import router as ws_router
 
 settings = get_settings()
 
@@ -38,8 +39,12 @@ app.add_middleware(
 
 api_v1 = APIRouter(prefix=settings.API_V1_PREFIX)
 api_v1.include_router(platform.router)
+api_v1.include_router(deriv_oauth.router)
+api_v1.include_router(auth.router)
+api_v1.include_router(accounts.router)
 api_v1.include_router(admin_stub.router)
 app.include_router(api_v1)
+app.include_router(ws_router)
 
 
 @app.get("/health", tags=["system"])
