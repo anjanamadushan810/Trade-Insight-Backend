@@ -12,6 +12,7 @@ ContractTypeLiteral = Literal[
     "DIGITUNDER",
     "DIGITMATCH",
     "DIGITDIFF",
+    "ACCU",
 ]
 
 
@@ -28,6 +29,7 @@ class BotStartIn(BaseModel):
     multiplier: float = Field(default=2.1, ge=1.1, le=3.5)
     max_steps: int = Field(default=5, ge=1, le=10)
     barrier: Optional[str] = None
+    growth_rate: Optional[float] = Field(default=None, ge=0.01, le=0.05)
     confirm_real: bool = False
 
 
@@ -38,6 +40,12 @@ class InstantTradeIn(BaseModel):
     duration: int = Field(default=1, ge=1, le=15)
     duration_unit: Literal["t"] = "t"
     barrier: Optional[str] = None
+    growth_rate: Optional[float] = Field(default=None, ge=0.01, le=0.05)
+    confirm_real: bool = False
+
+
+class BatchTradeIn(BaseModel):
+    trades: List[InstantTradeIn] = Field(..., min_length=1, max_length=10)
     confirm_real: bool = False
 
 
@@ -83,4 +91,11 @@ class TradeSummaryOut(BaseModel):
     losses: int
     win_rate: float
     net_pnl: float
+    trades: List[TradeLogOut]
+
+
+class BatchTradeOut(BaseModel):
+    total: int
+    wins: int
+    total_profit: float
     trades: List[TradeLogOut]

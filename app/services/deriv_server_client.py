@@ -86,6 +86,7 @@ async def execute_deriv_contract(
     duration_unit: str = "t",
     currency: str = "USD",
     barrier: Optional[str] = None,
+    growth_rate: Optional[float] = None,
     app_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
@@ -105,10 +106,13 @@ async def execute_deriv_contract(
             "basis": "stake",
             "contract_type": contract_type,
             "currency": currency,
-            "duration": duration,
-            "duration_unit": duration_unit,
             "symbol": symbol,
         }
+        if contract_type == "ACCU":
+            parameters["growth_rate"] = growth_rate or 0.02
+        else:
+            parameters["duration"] = duration
+            parameters["duration_unit"] = duration_unit
         if barrier is not None:
             parameters["barrier"] = barrier
 

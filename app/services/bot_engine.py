@@ -42,23 +42,38 @@ class BotEngine:
         contract_type: str,
         stake: float,
         barrier: Optional[str] = None,
+        growth_rate: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Realistic probability & payout simulation for Dev Sandbox mode."""
         b = int(barrier) if (barrier is not None and barrier.isdigit()) else 5
-        if contract_type == "DIGITDIFF":
+        if contract_type == "ACCU":
+            rate = growth_rate or 0.02
+            ticks_survived = random.randint(2, 7)
+            hit_barrier = random.random() < (0.18 + rate * 4)
+            if hit_barrier:
+                won = False
+                mult = 0.0
+            else:
+                won = True
+                mult = (1.0 + rate) ** ticks_survived
+        elif contract_type == "DIGITDIFF":
             win_prob, mult = 0.90, 1.09
+            won = random.random() < win_prob
         elif contract_type == "DIGITMATCH":
             win_prob, mult = 0.10, 9.80
+            won = random.random() < win_prob
         elif contract_type == "DIGITOVER":
             win_prob = max(0.10, (9 - b) / 10.0)
             mult = round(0.95 / win_prob, 2)
+            won = random.random() < win_prob
         elif contract_type == "DIGITUNDER":
             win_prob = max(0.10, b / 10.0)
             mult = round(0.95 / win_prob, 2)
+            won = random.random() < win_prob
         else:
             win_prob, mult = 0.52, 1.95
+            won = random.random() < win_prob
 
-        won = random.random() < win_prob
         payout = round(stake * mult, 2) if won else 0.0
         profit = round(payout - stake, 2) if won else round(-stake, 2)
         return {
@@ -254,6 +269,7 @@ class BotEngine:
                         contract_type=config.contract_type,
                         stake=current_stake,
                         barrier=config.barrier,
+                        growth_rate=config.growth_rate,
                     )
                 else:
                     trade_result = await execute_deriv_contract(
@@ -265,6 +281,7 @@ class BotEngine:
                         duration_unit=config.duration_unit,
                         currency=acc.currency,
                         barrier=config.barrier,
+                        growth_rate=config.growth_rate,
                     )
 
                 won = trade_result["status"] == "won"
