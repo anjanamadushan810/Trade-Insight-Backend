@@ -88,6 +88,34 @@ async def stop_bot(
     return _to_session_out(row)
 
 
+@router.post("/{session_id}/pause", response_model=BotSessionOut)
+async def pause_bot(
+    session_id: int,
+    user: User = Depends(get_current_user),
+) -> BotSessionOut:
+    row = await bot_engine.pause_session(session_id=session_id, user_id=user.id)
+    if not row:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Active bot session not found",
+        )
+    return _to_session_out(row)
+
+
+@router.post("/{session_id}/resume", response_model=BotSessionOut)
+async def resume_bot(
+    session_id: int,
+    user: User = Depends(get_current_user),
+) -> BotSessionOut:
+    row = await bot_engine.resume_session(session_id=session_id, user_id=user.id)
+    if not row:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Paused bot session not found",
+        )
+    return _to_session_out(row)
+
+
 @router.get("/active", response_model=Optional[BotSessionOut])
 async def get_active_bot(
     user: User = Depends(get_current_user),

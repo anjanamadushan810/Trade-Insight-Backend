@@ -18,6 +18,7 @@ ContractTypeLiteral = Literal[
 
 class BotStartIn(BaseModel):
     bot_slug: str = Field(default="ai-auto-trader", min_length=2, max_length=64)
+    mode: Literal["server", "cloud_pilot"] = "server"
     market: str = Field(default="1HZ100V", min_length=2, max_length=32)
     contract_type: ContractTypeLiteral = "CALL"
     strategy: Literal["martingale", "fixed", "anti_martingale"] = "martingale"

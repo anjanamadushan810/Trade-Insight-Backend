@@ -1,7 +1,7 @@
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.domain import BotCatalogItem, PlatformAnnouncement, SiteSetting
+from app.models.domain import BotCatalogItem, CopyStrategy, PlatformAnnouncement, SiteSetting
 
 DEFAULT_BOT_CATALOG = [
     {
@@ -175,12 +175,65 @@ DEFAULT_SETTINGS = {
 }
 
 
+DEFAULT_COPY_STRATEGIES = [
+    {
+        "slug": "quantum-trend-alpha",
+        "name": "Quantum Trend Alpha",
+        "description": "Server-side Rise/Fall trend follower on V100 (1s) with disciplined 3-step recovery.",
+        "risk_level": "medium",
+        "win_rate": 64.8,
+        "total_pnl": 1842.50,
+        "drawdown": 8.4,
+        "is_featured": True,
+        "is_active": True,
+    },
+    {
+        "slug": "digit-shield-conservative",
+        "name": "Digit Shield Conservative",
+        "description": "Low-drawdown Digit Differs strategy engineered for consistent daily yield.",
+        "risk_level": "low",
+        "win_rate": 89.2,
+        "total_pnl": 965.40,
+        "drawdown": 4.1,
+        "is_featured": True,
+        "is_active": True,
+    },
+    {
+        "slug": "volatility-scalper-pro",
+        "name": "Volatility Scalper Pro",
+        "description": "High-frequency Over/Under momentum engine across V75 (1s) and V100 (1s).",
+        "risk_level": "high",
+        "win_rate": 58.4,
+        "total_pnl": 2710.80,
+        "drawdown": 16.2,
+        "is_featured": False,
+        "is_active": True,
+    },
+    {
+        "slug": "evening-parity-pulse",
+        "name": "Evening Parity Pulse",
+        "description": "Balanced Even/Odd digit sequence trader with automatic TP/SL lock.",
+        "risk_level": "medium",
+        "win_rate": 61.5,
+        "total_pnl": 1245.00,
+        "drawdown": 9.7,
+        "is_featured": False,
+        "is_active": True,
+    },
+]
+
+
 async def seed_initial_data(db: AsyncSession) -> None:
-    """Idempotently seed initial tool catalog, announcements, and platform settings."""
+    """Idempotently seed initial tool catalog, copy strategies, announcements, and settings."""
     existing_bots = (await db.execute(select(BotCatalogItem.id).limit(1))).first()
     if not existing_bots:
         for item in DEFAULT_BOT_CATALOG:
             db.add(BotCatalogItem(**item))
+
+    existing_copy = (await db.execute(select(CopyStrategy.id).limit(1))).first()
+    if not existing_copy:
+        for item in DEFAULT_COPY_STRATEGIES:
+            db.add(CopyStrategy(**item))
 
     existing_news = (await db.execute(select(PlatformAnnouncement.id).limit(1))).first()
     if not existing_news:

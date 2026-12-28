@@ -21,6 +21,8 @@ class BotEngine:
     def __init__(self) -> None:
         # Maps session_id -> running asyncio.Task
         self._tasks: Dict[int, asyncio.Task[None]] = {}
+        # Maps session_id -> asyncio.Event (set = running, cleared = paused)
+        self._pause_events: Dict[int, asyncio.Event] = {}
         # Maps user_id -> active session_id
         self._user_active: Dict[int, int] = {}
         # In-memory sandbox balance tracker per login_id
@@ -106,7 +108,7 @@ class BotEngine:
                 user_id=user.id,
                 account_login_id=account.login_id,
                 bot_slug=config.bot_slug,
-                mode="server",
+                mode=config.mode,
                 market=config.market,
                 config_json=json.dumps(config.model_dump()),
                 stake=config.stake,
@@ -121,6 +123,10 @@ class BotEngine:
             await db.commit()
             await db.refresh(session_row)
 
+        pause_ev = asyncio.Event()
+        pause_ev.set()
+        self._pause_events[session_row.id] = pause_ev
+
         task = asyncio.create_task(
             self._run_loop(session_row.id, user.id, account.id, config),
             name=f"bot-session-{session_row.id}",
@@ -128,6 +134,68 @@ class BotEngine:
         self._tasks[session_row.id] = task
         self._user_active[user.id] = session_row.id
         return session_row
+
+    async def pause_session(self, session_id: int, user_id: int) -> Optional[BotSession]:
+        if self.get_active_session_id(user_id) != session_id:
+            return None
+        ev = self._pause_events.get(session_id)
+        if ev:
+            ev.clear()
+        async with AsyncSessionLocal() as db:
+            row = (
+                await db.execute(
+                    select(BotSession).where(BotSession.id == session_id, BotSession.user_id == user_id)
+                )
+            ).scalar_one_or_none()
+            if row:
+                row.status = "paused"
+                await db.commit()
+                await db.refresh(row)
+                await self._broadcast_bot_status(
+                    user_id=user_id,
+                    session_row=row,
+                    phase="paused",
+                    current_stake=row.stake,
+                    step=0,
+                )
+                await ws_manager.emit_console_log(
+                    user_id,
+                    f"Cloud Pilot session #{row.id} paused by user.",
+                    level="warn",
+                    category="trades",
+                )
+            return row
+
+    async def resume_session(self, session_id: int, user_id: int) -> Optional[BotSession]:
+        if self.get_active_session_id(user_id) != session_id:
+            return None
+        async with AsyncSessionLocal() as db:
+            row = (
+                await db.execute(
+                    select(BotSession).where(BotSession.id == session_id, BotSession.user_id == user_id)
+                )
+            ).scalar_one_or_none()
+            if row:
+                row.status = "running"
+                await db.commit()
+                await db.refresh(row)
+                await self._broadcast_bot_status(
+                    user_id=user_id,
+                    session_row=row,
+                    phase="running",
+                    current_stake=row.stake,
+                    step=0,
+                )
+                await ws_manager.emit_console_log(
+                    user_id,
+                    f"Cloud Pilot session #{row.id} resumed.",
+                    level="success",
+                    category="trades",
+                )
+        ev = self._pause_events.get(session_id)
+        if ev:
+            ev.set()
+        return row
 
     async def stop_session(self, session_id: int, user_id: int, reason: str = "stopped_manual") -> Optional[BotSession]:
         task = self._tasks.get(session_id)
@@ -139,6 +207,7 @@ class BotEngine:
                 pass
 
         self._tasks.pop(session_id, None)
+        self._pause_events.pop(session_id, None)
         if self._user_active.get(user_id) == session_id:
             self._user_active.pop(user_id, None)
 
@@ -148,7 +217,7 @@ class BotEngine:
                     select(BotSession).where(BotSession.id == session_id, BotSession.user_id == user_id)
                 )
             ).scalar_one_or_none()
-            if row and row.status in ("running", "analyzing", "open_trade"):
+            if row and row.status in ("running", "analyzing", "open_trade", "paused"):
                 row.status = reason
                 row.ended_at = datetime.now(timezone.utc)
                 await db.commit()
@@ -238,6 +307,10 @@ class BotEngine:
             )
 
             while True:
+                pause_ev = self._pause_events.get(session_id)
+                if pause_ev:
+                    await pause_ev.wait()
+
                 # 1. Analyzing phase
                 await self._broadcast_bot_status(
                     user_id=user_id,
@@ -434,6 +507,7 @@ class BotEngine:
             )
         finally:
             self._tasks.pop(session_id, None)
+            self._pause_events.pop(session_id, None)
             if self._user_active.get(user_id) == session_id:
                 self._user_active.pop(user_id, None)
 
