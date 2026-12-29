@@ -25,9 +25,9 @@ class BotStartIn(BaseModel):
     stake: float = Field(default=1.0, gt=0)
     take_profit: float = Field(default=10.0, gt=0)
     stop_loss: float = Field(default=10.0, gt=0)
-    duration: int = Field(default=5, ge=1, le=15)
-    duration_unit: Literal["t"] = "t"
-    multiplier: float = Field(default=2.1, ge=1.1, le=3.5)
+    duration: int = Field(default=5, ge=1, le=3600)
+    duration_unit: Literal["t", "s", "m"] = "t"
+    multiplier: float = Field(default=2.1, ge=1.1, le=5.0)
     max_steps: int = Field(default=5, ge=1, le=10)
     barrier: Optional[str] = None
     growth_rate: Optional[float] = Field(default=None, ge=0.01, le=0.05)
@@ -38,8 +38,8 @@ class InstantTradeIn(BaseModel):
     market: str = Field(default="1HZ100V", min_length=2, max_length=32)
     contract_type: ContractTypeLiteral
     stake: float = Field(default=1.0, gt=0)
-    duration: int = Field(default=1, ge=1, le=15)
-    duration_unit: Literal["t"] = "t"
+    duration: int = Field(default=1, ge=1, le=3600)
+    duration_unit: Literal["t", "s", "m"] = "t"
     barrier: Optional[str] = None
     growth_rate: Optional[float] = Field(default=None, ge=0.01, le=0.05)
     confirm_real: bool = False
