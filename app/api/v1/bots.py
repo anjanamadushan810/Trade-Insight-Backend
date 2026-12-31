@@ -1,7 +1,7 @@
 import json
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -22,6 +22,20 @@ def _to_session_out(row: BotSession) -> BotSessionOut:
         cfg = json.loads(row.config_json or "{}")
     except json.JSONDecodeError:
         cfg = {}
+    rt = bot_engine.get_runtime_snapshot(row.id)
+    if rt:
+        current_stake = float(rt["current_stake"])
+        step = int(rt["step"])
+        cum_loss = float(rt["cum_loss"])
+    else:
+        try:
+            rec = json.loads(row.recovery_state_json or "{}")
+        except json.JSONDecodeError:
+            rec = {}
+        current_stake = float(rec.get("current_stake", row.stake))
+        step = int(rec.get("step", 0))
+        cum_loss = float(rec.get("cum_loss", 0.0))
+
     return BotSessionOut(
         id=row.id,
         account_login_id=row.account_login_id,
@@ -30,6 +44,9 @@ def _to_session_out(row: BotSession) -> BotSessionOut:
         market=row.market,
         status=row.status,
         stake=row.stake,
+        current_stake=current_stake,
+        step=step,
+        cum_loss=cum_loss,
         take_profit=row.take_profit,
         stop_loss=row.stop_loss,
         net_pnl=round(row.net_pnl, 2),
@@ -153,10 +170,11 @@ async def resume_bot(
 
 @router.get("/active", response_model=Optional[BotSessionOut])
 async def get_active_bot(
+    bot_slug: Optional[str] = Query(default=None),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> Optional[BotSessionOut]:
-    sid = bot_engine.get_active_session_id(user.id)
+    sid = bot_engine.get_active_session_id(user.id, bot_slug=bot_slug)
     if sid is None:
         return None
     row = (
@@ -165,6 +183,24 @@ async def get_active_bot(
         )
     ).scalar_one_or_none()
     return _to_session_out(row) if row else None
+
+
+@router.get("/active-all", response_model=List[BotSessionOut])
+async def list_all_active_bots(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> List[BotSessionOut]:
+    sids = bot_engine.get_active_session_ids(user.id)
+    if not sids:
+        return []
+    rows = (
+        await db.execute(
+            select(BotSession)
+            .where(BotSession.id.in_(sids), BotSession.user_id == user.id)
+            .order_by(BotSession.id.desc())
+        )
+    ).scalars().all()
+    return [_to_session_out(r) for r in rows]
 
 
 @router.get("/sessions", response_model=List[BotSessionOut])

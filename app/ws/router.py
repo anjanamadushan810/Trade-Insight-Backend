@@ -71,7 +71,15 @@ async def ws_positions(
         if acc:
             token_plain = decrypt_secret(acc.encrypted_oauth_token)
             if token_plain.startswith("sandbox-"):
-                balance_val = bot_engine.get_sandbox_balance(acc.login_id, acc.account_type)
+                async with AsyncSessionLocal() as db:
+                    acc_db = (
+                        await db.execute(select(DerivAccount).where(DerivAccount.id == acc.id))
+                    ).scalar_one_or_none()
+                    balance_val = (
+                        await bot_engine.get_sandbox_balance_db(db, acc_db)
+                        if acc_db
+                        else bot_engine.get_sandbox_balance(acc.login_id, acc.account_type)
+                    )
                 await websocket.send_json(
                     {
                         "type": "account_snapshot",
@@ -260,13 +268,18 @@ async def ws_bots(
 
     await ws_manager.connect("bots", user.id, websocket)
     try:
-        sid = bot_engine.get_active_session_id(user.id)
-        if sid is not None:
+        sids = bot_engine.get_active_session_ids(user.id)
+        if sids:
             async with AsyncSessionLocal() as db:
-                row = (
-                    await db.execute(select(BotSession).where(BotSession.id == sid))
-                ).scalar_one_or_none()
-            if row:
+                rows = (
+                    await db.execute(
+                        select(BotSession)
+                        .where(BotSession.id.in_(sids), BotSession.user_id == user.id)
+                        .order_by(BotSession.id.asc())
+                    )
+                ).scalars().all()
+            for row in rows:
+                rt = bot_engine.get_runtime_snapshot(row.id)
                 await websocket.send_json(
                     {
                         "type": "bot_status",
@@ -275,8 +288,9 @@ async def ws_bots(
                         "market": row.market,
                         "status": row.status,
                         "base_stake": row.stake,
-                        "current_stake": row.stake,
-                        "step": 0,
+                        "current_stake": rt["current_stake"] if rt else row.stake,
+                        "step": rt["step"] if rt else 0,
+                        "cum_loss": rt["cum_loss"] if rt else 0.0,
                         "take_profit": row.take_profit,
                         "stop_loss": row.stop_loss,
                         "net_pnl": round(row.net_pnl, 2),

@@ -165,13 +165,14 @@ async def execute_instant_trade(
             "account_type": acc.account_type,
         },
     )
-    await db.commit()
+    if is_sandbox:
+        new_bal = await bot_engine.credit_sandbox_balance_db(db, acc, float(result["profit"]))
+        await db.commit()
+    else:
+        await db.commit()
     await db.refresh(trade_row)
 
     if is_sandbox:
-        new_bal = bot_engine.credit_sandbox_balance(
-            acc.login_id, acc.account_type, float(result["profit"])
-        )
         await ws_manager.send_user_event(
             "positions",
             user.id,
@@ -304,12 +305,13 @@ async def execute_batch_trades(
             "account_type": acc.account_type,
         },
     )
+    if is_sandbox:
+        new_bal = await bot_engine.credit_sandbox_balance_db(db, acc, total_profit)
     await db.commit()
     for r in saved_rows:
         await db.refresh(r)
 
     if is_sandbox:
-        new_bal = bot_engine.credit_sandbox_balance(acc.login_id, acc.account_type, total_profit)
         await ws_manager.send_user_event(
             "positions",
             user.id,

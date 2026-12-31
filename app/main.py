@@ -19,6 +19,7 @@ from app.api.v1 import (
 from app.core.config import get_settings, validate_runtime_security
 from app.core.database import AsyncSessionLocal, Base, engine
 from app.core.seed import seed_initial_data
+from app.services.bot_engine import bot_engine
 from app.services.deriv_ws_pool import deriv_ws_pool
 from app.services.tick_hub import tick_hub
 from app.ws.router import router as ws_router
@@ -59,9 +60,11 @@ async def lifespan(_: FastAPI):
             await conn.run_sync(Base.metadata.create_all)
         async with AsyncSessionLocal() as db:
             await seed_initial_data(db)
+        await bot_engine.recover_orphaned_sessions()
     if settings.ENABLE_LIVE_TICK_HUB:
         tick_hub.start()
     yield
+    await bot_engine.stop_all_sessions()
     await tick_hub.stop()
     await deriv_ws_pool.close_all()
     await engine.dispose()

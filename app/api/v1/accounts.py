@@ -57,7 +57,7 @@ async def switch_account(
     token_plain = decrypt_secret(target.encrypted_oauth_token)
     is_sandbox = token_plain.startswith("sandbox-")
     if is_sandbox:
-        balance_val = bot_engine.get_sandbox_balance(target.login_id, target.account_type)
+        balance_val = await bot_engine.get_sandbox_balance_db(db, target)
         needs_re = target.needs_reconnect
     else:
         try:

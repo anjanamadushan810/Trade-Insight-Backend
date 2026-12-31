@@ -1,10 +1,12 @@
 import asyncio
 import json
 import random
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import AsyncSessionLocal
 from app.core.security import decrypt_secret
@@ -16,29 +18,68 @@ from app.services.recovery_math import MAX_DERIV_STAKE
 from app.services.risk_guard import check_session_limits, compute_next_stake
 from app.ws.connection_manager import ws_manager
 
+MAX_CONCURRENT_BOTS_PER_USER = 5
+
+
+@dataclass
+class ActiveBotRuntime:
+    session_id: int
+    user_id: int
+    account_login_id: str
+    bot_slug: str
+    current_stake: float
+    step: int
+    cum_loss: float
+    task: asyncio.Task[None]
+    pause_event: asyncio.Event
+
 
 class BotEngine:
-    """Async execution coordinator for Trade Insight automated trading sessions."""
+    """Async concurrent execution coordinator for Trade Insight automated bot sessions."""
 
     def __init__(self) -> None:
-        # Maps session_id -> running asyncio.Task
-        self._tasks: Dict[int, asyncio.Task[None]] = {}
-        # Maps session_id -> asyncio.Event (set = running, cleared = paused)
-        self._pause_events: Dict[int, asyncio.Event] = {}
-        # Maps user_id -> active session_id
-        self._user_active: Dict[int, int] = {}
-        # In-memory sandbox balance tracker per login_id
+        self._sessions: Dict[int, ActiveBotRuntime] = {}
+        self._user_bot_sessions: Dict[int, Dict[str, int]] = {}
         self._sandbox_balances: Dict[str, float] = {}
+
+    @staticmethod
+    def _default_sandbox_balance(account_type: str) -> float:
+        return 10000.00 if account_type == "demo" else 250.00
 
     def get_sandbox_balance(self, login_id: str, account_type: str) -> float:
         if login_id not in self._sandbox_balances:
-            self._sandbox_balances[login_id] = 10000.00 if account_type == "demo" else 250.00
+            self._sandbox_balances[login_id] = self._default_sandbox_balance(account_type)
         return self._sandbox_balances[login_id]
 
     def credit_sandbox_balance(self, login_id: str, account_type: str, delta: float) -> float:
         current = self.get_sandbox_balance(login_id, account_type)
         updated = round(current + delta, 2)
         self._sandbox_balances[login_id] = updated
+        return updated
+
+    async def get_sandbox_balance_db(self, db: AsyncSession, account: DerivAccount) -> float:
+        if account.sandbox_balance is None:
+            account.sandbox_balance = self._sandbox_balances.get(
+                account.login_id, self._default_sandbox_balance(account.account_type)
+            )
+            await db.commit()
+        bal = round(float(account.sandbox_balance), 2)
+        self._sandbox_balances[account.login_id] = bal
+        return bal
+
+    async def credit_sandbox_balance_db(
+        self, db: AsyncSession, account: DerivAccount, delta: float
+    ) -> float:
+        base = (
+            float(account.sandbox_balance)
+            if account.sandbox_balance is not None
+            else self._sandbox_balances.get(
+                account.login_id, self._default_sandbox_balance(account.account_type)
+            )
+        )
+        updated = round(base + float(delta), 2)
+        account.sandbox_balance = updated
+        self._sandbox_balances[account.login_id] = updated
         return updated
 
     def simulate_contract_outcome(
@@ -91,12 +132,78 @@ class BotEngine:
             "status": "won" if won else "lost",
         }
 
-    def get_active_session_id(self, user_id: int) -> Optional[int]:
-        sid = self._user_active.get(user_id)
-        if sid is not None and sid in self._tasks and not self._tasks[sid].done():
-            return sid
-        self._user_active.pop(user_id, None)
-        return None
+    def _cleanup_finished_for_user(self, user_id: int) -> Dict[str, int]:
+        bot_map = self._user_bot_sessions.get(user_id)
+        if not bot_map:
+            return {}
+        for slug, sid in list(bot_map.items()):
+            rt = self._sessions.get(sid)
+            if rt is None or rt.task.done():
+                bot_map.pop(slug, None)
+                self._sessions.pop(sid, None)
+        if not bot_map:
+            self._user_bot_sessions.pop(user_id, None)
+            return {}
+        return dict(bot_map)
+
+    def get_active_session_ids(self, user_id: int) -> List[int]:
+        bot_map = self._cleanup_finished_for_user(user_id)
+        return list(bot_map.values())
+
+    def get_active_session_id(
+        self, user_id: int, bot_slug: Optional[str] = None
+    ) -> Optional[int]:
+        bot_map = self._cleanup_finished_for_user(user_id)
+        if not bot_map:
+            return None
+        if bot_slug is not None:
+            return bot_map.get(bot_slug)
+        return max(bot_map.values())
+
+    def get_runtime_snapshot(self, session_id: int) -> Optional[Dict[str, Any]]:
+        rt = self._sessions.get(session_id)
+        if not rt:
+            return None
+        return {
+            "session_id": rt.session_id,
+            "bot_slug": rt.bot_slug,
+            "current_stake": rt.current_stake,
+            "step": rt.step,
+            "cum_loss": rt.cum_loss,
+        }
+
+    async def recover_orphaned_sessions(self) -> int:
+        """Mark any pre-crash running/paused DB sessions cleanly on server startup."""
+        recovered = 0
+        now = datetime.now(timezone.utc)
+        async with AsyncSessionLocal() as db:
+            rows = (
+                await db.execute(
+                    select(BotSession).where(
+                        BotSession.status.in_(("running", "analyzing", "open_trade", "paused"))
+                    )
+                )
+            ).scalars().all()
+            for row in rows:
+                if row.id not in self._sessions:
+                    row.status = "stopped_server_restart"
+                    row.ended_at = now
+                    recovered += 1
+            if recovered:
+                await db.commit()
+        return recovered
+
+    async def stop_all_sessions(self) -> None:
+        for sid, rt in list(self._sessions.items()):
+            if not rt.task.done():
+                rt.task.cancel()
+                try:
+                    await rt.task
+                except asyncio.CancelledError:
+                    pass
+        self._sessions.clear()
+        self._user_bot_sessions.clear()
+        await self.recover_orphaned_sessions()
 
     async def start_session(
         self,
@@ -104,10 +211,23 @@ class BotEngine:
         account: DerivAccount,
         config: BotStartIn,
     ) -> BotSession:
-        existing_sid = self.get_active_session_id(user.id)
-        if existing_sid is not None:
-            raise ValueError(f"Bot session #{existing_sid} is already running. Stop it first.")
+        active_map = self._cleanup_finished_for_user(user.id)
+        if config.bot_slug in active_map:
+            existing_sid = active_map[config.bot_slug]
+            raise ValueError(
+                f"Bot '{config.bot_slug}' is already running on session #{existing_sid}. Stop it first."
+            )
+        if len(active_map) >= MAX_CONCURRENT_BOTS_PER_USER:
+            raise ValueError(
+                f"Maximum concurrent bot limit ({MAX_CONCURRENT_BOTS_PER_USER}) reached. Stop one before starting another."
+            )
 
+        initial_recovery = {
+            "current_stake": round(config.stake, 2),
+            "step": 0,
+            "cum_loss": 0.0,
+            "consecutive_losses": 0,
+        }
         async with AsyncSessionLocal() as db:
             session_row = BotSession(
                 user_id=user.id,
@@ -116,6 +236,7 @@ class BotEngine:
                 mode=config.mode,
                 market=config.market,
                 config_json=json.dumps(config.model_dump()),
+                recovery_state_json=json.dumps(initial_recovery),
                 stake=config.stake,
                 take_profit=config.take_profit,
                 stop_loss=config.stop_loss,
@@ -130,22 +251,30 @@ class BotEngine:
 
         pause_ev = asyncio.Event()
         pause_ev.set()
-        self._pause_events[session_row.id] = pause_ev
-
         task = asyncio.create_task(
             self._run_loop(session_row.id, user.id, account.id, config),
             name=f"bot-session-{session_row.id}",
         )
-        self._tasks[session_row.id] = task
-        self._user_active[user.id] = session_row.id
+        runtime = ActiveBotRuntime(
+            session_id=session_row.id,
+            user_id=user.id,
+            account_login_id=account.login_id,
+            bot_slug=config.bot_slug,
+            current_stake=round(config.stake, 2),
+            step=0,
+            cum_loss=0.0,
+            task=task,
+            pause_event=pause_ev,
+        )
+        self._sessions[session_row.id] = runtime
+        self._user_bot_sessions.setdefault(user.id, {})[config.bot_slug] = session_row.id
         return session_row
 
     async def pause_session(self, session_id: int, user_id: int) -> Optional[BotSession]:
-        if self.get_active_session_id(user_id) != session_id:
+        rt = self._sessions.get(session_id)
+        if not rt or rt.user_id != user_id or rt.task.done():
             return None
-        ev = self._pause_events.get(session_id)
-        if ev:
-            ev.clear()
+        rt.pause_event.clear()
         async with AsyncSessionLocal() as db:
             row = (
                 await db.execute(
@@ -160,19 +289,22 @@ class BotEngine:
                     user_id=user_id,
                     session_row=row,
                     phase="paused",
-                    current_stake=row.stake,
-                    step=0,
+                    current_stake=rt.current_stake,
+                    step=rt.step,
+                    cum_loss=rt.cum_loss,
                 )
+                bot_label = get_bot_display_name(row.bot_slug) or row.bot_slug
                 await ws_manager.emit_console_log(
                     user_id,
-                    f"Cloud Pilot session #{row.id} paused by user.",
+                    f"{bot_label} session #{row.id} paused by user.",
                     level="warn",
                     category="trades",
                 )
             return row
 
     async def resume_session(self, session_id: int, user_id: int) -> Optional[BotSession]:
-        if self.get_active_session_id(user_id) != session_id:
+        rt = self._sessions.get(session_id)
+        if not rt or rt.user_id != user_id or rt.task.done():
             return None
         async with AsyncSessionLocal() as db:
             row = (
@@ -188,33 +320,39 @@ class BotEngine:
                     user_id=user_id,
                     session_row=row,
                     phase="running",
-                    current_stake=row.stake,
-                    step=0,
+                    current_stake=rt.current_stake,
+                    step=rt.step,
+                    cum_loss=rt.cum_loss,
                 )
+                bot_label = get_bot_display_name(row.bot_slug) or row.bot_slug
                 await ws_manager.emit_console_log(
                     user_id,
-                    f"Cloud Pilot session #{row.id} resumed.",
+                    f"{bot_label} session #{row.id} resumed.",
                     level="success",
                     category="trades",
                 )
-        ev = self._pause_events.get(session_id)
-        if ev:
-            ev.set()
+        rt.pause_event.set()
         return row
 
     async def stop_session(self, session_id: int, user_id: int, reason: str = "stopped_manual") -> Optional[BotSession]:
-        task = self._tasks.get(session_id)
-        if task and not task.done():
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
+        rt = self._sessions.get(session_id)
+        last_stake = rt.current_stake if rt else None
+        last_step = rt.step if rt else 0
+        last_cum = rt.cum_loss if rt else 0.0
 
-        self._tasks.pop(session_id, None)
-        self._pause_events.pop(session_id, None)
-        if self._user_active.get(user_id) == session_id:
-            self._user_active.pop(user_id, None)
+        if rt and rt.user_id == user_id:
+            if not rt.task.done():
+                rt.task.cancel()
+                try:
+                    await rt.task
+                except asyncio.CancelledError:
+                    pass
+            self._sessions.pop(session_id, None)
+            user_map = self._user_bot_sessions.get(user_id)
+            if user_map and user_map.get(rt.bot_slug) == session_id:
+                user_map.pop(rt.bot_slug, None)
+                if not user_map:
+                    self._user_bot_sessions.pop(user_id, None)
 
         async with AsyncSessionLocal() as db:
             row = (
@@ -233,12 +371,14 @@ class BotEngine:
                 user_id=user_id,
                 session_row=row,
                 phase=reason,
-                current_stake=row.stake,
-                step=0,
+                current_stake=last_stake if last_stake is not None else row.stake,
+                step=last_step,
+                cum_loss=last_cum,
             )
+            bot_label = get_bot_display_name(row.bot_slug) or row.bot_slug
             await ws_manager.emit_console_log(
                 user_id,
-                f"Bot session #{row.id} stopped ({reason}) · Final P/L: {row.net_pnl:+.2f}",
+                f"{bot_label} session #{row.id} stopped ({reason}) · Final P/L: {row.net_pnl:+.2f}",
                 level="warn",
                 category="trades",
             )
@@ -251,6 +391,7 @@ class BotEngine:
         phase: str,
         current_stake: float,
         step: int,
+        cum_loss: float = 0.0,
         last_trade: Optional[Dict[str, Any]] = None,
     ) -> None:
         await ws_manager.send_user_event(
@@ -265,6 +406,7 @@ class BotEngine:
                 "base_stake": session_row.stake,
                 "current_stake": current_stake,
                 "step": step,
+                "cum_loss": round(cum_loss, 2),
                 "take_profit": session_row.take_profit,
                 "stop_loss": session_row.stop_loss,
                 "net_pnl": round(session_row.net_pnl, 2),
@@ -304,22 +446,26 @@ class BotEngine:
 
             token_plain = decrypt_secret(acc.encrypted_oauth_token)
             is_sandbox = token_plain.startswith("sandbox-")
-            if is_sandbox and acc.login_id not in self._sandbox_balances:
-                self._sandbox_balances[acc.login_id] = (
-                    10000.00 if acc.account_type == "demo" else 250.00
-                )
+            if is_sandbox:
+                async with AsyncSessionLocal() as db:
+                    acc_db = (
+                        await db.execute(select(DerivAccount).where(DerivAccount.id == account_id))
+                    ).scalar_one_or_none()
+                    if acc_db:
+                        await self.get_sandbox_balance_db(db, acc_db)
 
+            bot_label = get_bot_display_name(config.bot_slug) or config.bot_slug
             await ws_manager.emit_console_log(
                 user_id,
-                f"AI Auto Trader #{session_id} started on {config.market} ({config.contract_type} · {config.strategy.upper()} · Base ${config.stake:.2f})",
+                f"{bot_label} #{session_id} started on {config.market} ({config.contract_type} · {config.strategy.upper()} · Base ${config.stake:.2f})",
                 level="success",
                 category="trades",
             )
 
             while True:
-                pause_ev = self._pause_events.get(session_id)
-                if pause_ev:
-                    await pause_ev.wait()
+                rt = self._sessions.get(session_id)
+                if rt:
+                    await rt.pause_event.wait()
 
                 # 1. Analyzing phase
                 await self._broadcast_bot_status(
@@ -328,6 +474,7 @@ class BotEngine:
                     phase="analyzing",
                     current_stake=current_stake,
                     step=step,
+                    cum_loss=cum_loss,
                 )
                 await ws_manager.emit_console_log(
                     user_id,
@@ -400,14 +547,22 @@ class BotEngine:
                     session_row.trades_count += 1
                     if won:
                         session_row.wins_count += 1
+
+                    updated_sandbox_bal: Optional[float] = None
+                    if is_sandbox:
+                        acc_db = (
+                            await db.execute(select(DerivAccount).where(DerivAccount.id == account_id))
+                        ).scalar_one_or_none()
+                        if acc_db:
+                            updated_sandbox_bal = await self.credit_sandbox_balance_db(db, acc_db, profit)
+                        else:
+                            updated_sandbox_bal = self.credit_sandbox_balance(acc.login_id, acc.account_type, profit)
+
                     await db.commit()
                     await db.refresh(session_row)
                     await db.refresh(trade_row)
 
-                if is_sandbox:
-                    self._sandbox_balances[acc.login_id] = round(
-                        self._sandbox_balances[acc.login_id] + profit, 2
-                    )
+                if is_sandbox and updated_sandbox_bal is not None:
                     await ws_manager.send_user_event(
                         "positions",
                         user_id,
@@ -416,7 +571,7 @@ class BotEngine:
                             "login_id": acc.login_id,
                             "account_type": acc.account_type,
                             "currency": acc.currency,
-                            "balance": self._sandbox_balances[acc.login_id],
+                            "balance": updated_sandbox_bal,
                             "needs_reconnect": False,
                             "sandbox": True,
                         },
@@ -473,6 +628,7 @@ class BotEngine:
                         phase=stop_reason,
                         current_stake=current_stake,
                         step=step,
+                        cum_loss=cum_loss,
                         last_trade=last_trade_payload,
                     )
                     label = "Take Profit target reached" if stop_reason == "stopped_tp" else "Stop Loss limit triggered"
@@ -500,12 +656,34 @@ class BotEngine:
                     use_cumulative_recovery=True,
                 )
 
+                rt = self._sessions.get(session_id)
+                if rt:
+                    rt.current_stake = current_stake
+                    rt.step = step
+                    rt.cum_loss = cum_loss
+
+                async with AsyncSessionLocal() as db:
+                    s = (
+                        await db.execute(select(BotSession).where(BotSession.id == session_id))
+                    ).scalar_one_or_none()
+                    if s:
+                        s.recovery_state_json = json.dumps(
+                            {
+                                "current_stake": current_stake,
+                                "step": step,
+                                "cum_loss": cum_loss,
+                                "consecutive_losses": consecutive_losses,
+                            }
+                        )
+                        await db.commit()
+
                 await self._broadcast_bot_status(
                     user_id=user_id,
                     session_row=session_row,
                     phase="running",
                     current_stake=current_stake,
                     step=step,
+                    cum_loss=cum_loss,
                     last_trade=last_trade_payload,
                 )
                 await asyncio.sleep(0.5)
@@ -576,10 +754,12 @@ class BotEngine:
                 category="trades",
             )
         finally:
-            self._tasks.pop(session_id, None)
-            self._pause_events.pop(session_id, None)
-            if self._user_active.get(user_id) == session_id:
-                self._user_active.pop(user_id, None)
+            self._sessions.pop(session_id, None)
+            user_map = self._user_bot_sessions.get(user_id)
+            if user_map and user_map.get(config.bot_slug) == session_id:
+                user_map.pop(config.bot_slug, None)
+                if not user_map:
+                    self._user_bot_sessions.pop(user_id, None)
 
 
 bot_engine = BotEngine()

@@ -60,6 +60,9 @@ class BotSessionOut(BaseModel):
     market: str
     status: str
     stake: float
+    current_stake: Optional[float] = None
+    step: int = 0
+    cum_loss: float = 0.0
     take_profit: float
     stop_loss: float
     net_pnl: float
