@@ -6,7 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
 from app.core.database import AsyncSessionLocal
-from app.core.security import decode_jwt_token, decrypt_secret
+from app.core.security import decode_jwt_token, decrypt_secret, extract_token_subject_id
 from app.models.domain import BotSession, DerivAccount, User
 from app.services.bot_engine import bot_engine
 from app.services.deriv_server_client import fetch_deriv_balance_snapshot, fetch_deriv_proposal
@@ -20,11 +20,10 @@ async def _authenticate_ws(websocket: WebSocket, access_token: Optional[str]) ->
         await websocket.close(code=4401, reason="Missing access_token")
         return None
     payload = decode_jwt_token(access_token)
-    if not payload or payload.get("type") != "access":
+    user_id = extract_token_subject_id(payload) if payload and payload.get("type") == "access" else None
+    if user_id is None:
         await websocket.close(code=4401, reason="Invalid or expired access_token")
         return None
-
-    user_id = int(payload["sub"])
     async with AsyncSessionLocal() as db:
         user = (
             await db.execute(

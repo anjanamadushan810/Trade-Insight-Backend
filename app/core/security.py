@@ -1,9 +1,11 @@
 import base64
 import hashlib
 import os
+import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from jose import JWTError, jwt
 
@@ -15,6 +17,11 @@ settings = get_settings()
 def _derive_aes_key(raw_secret: str) -> bytes:
     """Derive a deterministic 256-bit AES key from AUTH_ENCRYPTION_KEY."""
     return hashlib.sha256(raw_secret.encode("utf-8")).digest()
+
+
+def hash_fingerprint(raw: str) -> str:
+    """Return a short non-reversible SHA-256 fingerprint safe for logs and pool keys."""
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
 def encrypt_secret(plaintext: str) -> str:
@@ -29,14 +36,19 @@ def encrypt_secret(plaintext: str) -> str:
 
 
 def decrypt_secret(token: str) -> str:
-    """Decrypt AES-256-GCM encrypted token."""
+    """Decrypt AES-256-GCM encrypted token and fail explicitly on tampering."""
     if not token:
         return ""
     key = _derive_aes_key(settings.AUTH_ENCRYPTION_KEY)
-    raw = base64.urlsafe_b64decode(token.encode("ascii"))
-    nonce, ciphertext = raw[:12], raw[12:]
-    aesgcm = AESGCM(key)
-    return aesgcm.decrypt(nonce, ciphertext, None).decode("utf-8")
+    try:
+        raw = base64.urlsafe_b64decode(token.encode("ascii"))
+        if len(raw) < 13:
+            raise ValueError("Encrypted payload too short")
+        nonce, ciphertext = raw[:12], raw[12:]
+        aesgcm = AESGCM(key)
+        return aesgcm.decrypt(nonce, ciphertext, None).decode("utf-8")
+    except (ValueError, InvalidTag, UnicodeDecodeError) as exc:
+        raise ValueError("Decryption failed: invalid or tampered secret") from exc
 
 
 def create_jwt_token(
@@ -45,7 +57,7 @@ def create_jwt_token(
     extra_claims: Optional[Dict[str, Any]] = None,
     expires_delta: Optional[timedelta] = None,
 ) -> str:
-    """Create a signed Trade Insight JWT token."""
+    """Create a signed Trade Insight JWT token with issuer and unique jti."""
     now = datetime.now(timezone.utc)
     if expires_delta is None:
         expires_delta = (
@@ -56,6 +68,8 @@ def create_jwt_token(
     payload: Dict[str, Any] = {
         "sub": subject,
         "type": token_type,
+        "iss": settings.JWT_ISSUER,
+        "jti": secrets.token_hex(16),
         "iat": int(now.timestamp()),
         "exp": int((now + expires_delta).timestamp()),
     }
@@ -65,8 +79,27 @@ def create_jwt_token(
 
 
 def decode_jwt_token(token: str) -> Optional[Dict[str, Any]]:
-    """Decode and validate a Trade Insight JWT token."""
+    """Decode and validate a Trade Insight JWT token including signature, expiry, and issuer."""
     try:
-        return jwt.decode(token, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM])
+        return jwt.decode(
+            token,
+            settings.JWT_SECRET_KEY,
+            algorithms=[settings.JWT_ALGORITHM],
+            issuer=settings.JWT_ISSUER,
+        )
     except JWTError:
+        return None
+
+
+def extract_token_subject_id(payload: Optional[Dict[str, Any]]) -> Optional[int]:
+    """Safely extract positive integer user ID from JWT claims without raising 500."""
+    if not payload:
+        return None
+    sub = payload.get("sub")
+    if sub is None:
+        return None
+    try:
+        uid = int(sub)
+        return uid if uid > 0 else None
+    except (TypeError, ValueError):
         return None

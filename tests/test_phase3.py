@@ -52,11 +52,11 @@ def test_phase3_instant_digit_execution_and_digit_pro_bot():
             journal = client.get("/api/v1/trades", headers=headers).json()
             assert journal["total_trades"] >= 2
 
-            # Digit Pulse Pro automated DIGITMATCH session
+            # Precision Strike automated DIGITMATCH session
             bot_start = client.post(
                 "/api/v1/bots/start",
                 json={
-                    "bot_slug": "digit-pulse-pro",
+                    "bot_slug": "precision-strike",
                     "market": "1HZ100V",
                     "contract_type": "DIGITMATCH",
                     "strategy": "fixed",

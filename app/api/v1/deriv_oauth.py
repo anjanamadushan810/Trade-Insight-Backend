@@ -2,7 +2,7 @@ from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -21,6 +21,7 @@ from app.schemas.auth import (
     DerivOAuthLinkIn,
     UserProfileOut,
 )
+from app.services.audit_service import extract_client_ip, record_audit_event
 from app.services.deriv_server_client import authorize_deriv_token
 
 router = APIRouter(prefix="/deriv", tags=["deriv-oauth"])
@@ -231,6 +232,15 @@ async def exchange_deriv_oauth(
                 )
             )
 
+    await record_audit_event(
+        db,
+        user_id=user.id,
+        action="oauth.exchange",
+        resource_type="user",
+        resource_id=str(user.id),
+        account_login_id=current_login_id,
+        detail={"linked_accounts": len(account_list)},
+    )
     await db.commit()
     user = (
         await db.execute(select(User).options(selectinload(User.accounts)).where(User.id == user.id))
@@ -241,6 +251,7 @@ async def exchange_deriv_oauth(
 @router.post("/oauth/link", response_model=UserProfileOut)
 async def link_active_deriv_account(
     body: DerivOAuthLinkIn,
+    request: Request,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> UserProfileOut:
@@ -253,6 +264,16 @@ async def link_active_deriv_account(
         )
     for acc in user.accounts:
         acc.is_active = acc.login_id == body.login_id
+    await record_audit_event(
+        db,
+        user_id=user.id,
+        action="oauth.link_account",
+        resource_type="deriv_account",
+        resource_id=target.login_id,
+        account_login_id=target.login_id,
+        ip_address=extract_client_ip(request),
+        detail={"account_type": target.account_type},
+    )
     await db.commit()
     refreshed = (
         await db.execute(select(User).options(selectinload(User.accounts)).where(User.id == user.id))
@@ -261,7 +282,10 @@ async def link_active_deriv_account(
 
 
 @router.post("/oauth/demo-session", response_model=AuthSessionOut)
-async def create_dev_sandbox_session(db: AsyncSession = Depends(get_db)) -> AuthSessionOut:
+async def create_dev_sandbox_session(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+) -> AuthSessionOut:
     """
     Development-only sandbox session so UI, account switching, and Tier-B WebSockets
     can be tested end-to-end before a real Deriv App ID / OAuth Client ID is configured.
@@ -299,6 +323,7 @@ async def create_dev_sandbox_session(db: AsyncSession = Depends(get_db)) -> Auth
                 token_expires_at=expires_at,
                 needs_reconnect=False,
                 is_active=True,
+                sandbox_balance=10000.00,
             )
         )
         db.add(
@@ -311,13 +336,23 @@ async def create_dev_sandbox_session(db: AsyncSession = Depends(get_db)) -> Auth
                 token_expires_at=expires_at,
                 needs_reconnect=False,
                 is_active=False,
+                sandbox_balance=250.00,
             )
         )
-        await db.commit()
-        user = (
-            await db.execute(
-                select(User).options(selectinload(User.accounts)).where(User.id == user.id)
-            )
-        ).scalar_one()
+    await record_audit_event(
+        db,
+        user_id=user.id,
+        action="auth.demo_session",
+        resource_type="user",
+        resource_id=str(user.id),
+        ip_address=extract_client_ip(request),
+        detail={"environment": settings.ENVIRONMENT},
+    )
+    await db.commit()
+    user = (
+        await db.execute(
+            select(User).options(selectinload(User.accounts)).where(User.id == user.id)
+        )
+    ).scalar_one()
 
     return issue_auth_session(user)

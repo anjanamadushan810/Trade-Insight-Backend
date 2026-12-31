@@ -3,6 +3,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.domain import BotCatalogItem, CopyStrategy, PlatformAnnouncement, SiteSetting
 
+REMOVED_BOT_SLUGS = {"cloud-pilot", "tick-radar", "digit-pulse-pro"}
+
 DEFAULT_BOT_CATALOG = [
     {
         "slug": "digit-pulse",
@@ -15,6 +17,7 @@ DEFAULT_BOT_CATALOG = [
         "route": "/bots/digit-pulse",
         "icon_key": "radar",
         "sort_order": 1,
+        "is_enabled": True,
     },
     {
         "slug": "multi-strike",
@@ -27,6 +30,7 @@ DEFAULT_BOT_CATALOG = [
         "route": "/bots/multi-strike",
         "icon_key": "layers",
         "sort_order": 2,
+        "is_enabled": True,
     },
     {
         "slug": "matrix-grid",
@@ -39,18 +43,7 @@ DEFAULT_BOT_CATALOG = [
         "route": "/bots/matrix-grid",
         "icon_key": "grid",
         "sort_order": 3,
-    },
-    {
-        "slug": "cloud-pilot",
-        "name": "Cloud Pilot",
-        "tagline": "24/7 server-side automated Rise/Fall trading even after browser closes",
-        "category": "auto-traders",
-        "contract_type": "RISE_FALL",
-        "badge": "CLOUD",
-        "risk_level": "medium",
-        "route": "/bots/cloud-pilot",
-        "icon_key": "cloud",
-        "sort_order": 4,
+        "is_enabled": True,
     },
     {
         "slug": "digit-pad",
@@ -62,7 +55,8 @@ DEFAULT_BOT_CATALOG = [
         "risk_level": "low",
         "route": "/bots/digit-pad",
         "icon_key": "keypad",
-        "sort_order": 5,
+        "sort_order": 4,
+        "is_enabled": True,
     },
     {
         "slug": "precision-strike",
@@ -74,7 +68,8 @@ DEFAULT_BOT_CATALOG = [
         "risk_level": "high",
         "route": "/bots/precision-strike",
         "icon_key": "crosshair",
-        "sort_order": 6,
+        "sort_order": 5,
+        "is_enabled": True,
     },
     {
         "slug": "twin-execution",
@@ -86,19 +81,8 @@ DEFAULT_BOT_CATALOG = [
         "risk_level": "medium",
         "route": "/bots/twin-execution",
         "icon_key": "split",
-        "sort_order": 7,
-    },
-    {
-        "slug": "tick-radar",
-        "name": "Tick Radar",
-        "tagline": "High-speed tick velocity chart with instant entry & digit tape",
-        "category": "analyzers",
-        "contract_type": "TICKS",
-        "badge": "TRENDING",
-        "risk_level": "low",
-        "route": "/bots/tick-radar",
-        "icon_key": "activity",
-        "sort_order": 8,
+        "sort_order": 6,
+        "is_enabled": True,
     },
     {
         "slug": "growth-engine",
@@ -110,7 +94,8 @@ DEFAULT_BOT_CATALOG = [
         "risk_level": "medium",
         "route": "/bots/growth-engine",
         "icon_key": "trending-up",
-        "sort_order": 9,
+        "sort_order": 7,
+        "is_enabled": True,
     },
     {
         "slug": "strategy-vault",
@@ -122,19 +107,8 @@ DEFAULT_BOT_CATALOG = [
         "risk_level": "medium",
         "route": "/bots/strategy-vault",
         "icon_key": "shield",
-        "sort_order": 10,
-    },
-    {
-        "slug": "digit-pulse-pro",
-        "name": "Digit Pulse Pro",
-        "tagline": "Multi-window heatmap (25–1000 ticks) with auto-trigger execution rules",
-        "category": "analyzers",
-        "contract_type": "DIGITS",
-        "badge": "AI",
-        "risk_level": "medium",
-        "route": "/bots/digit-pulse-pro",
-        "icon_key": "sparkles",
-        "sort_order": 11,
+        "sort_order": 8,
+        "is_enabled": True,
     },
     {
         "slug": "precision-classic",
@@ -146,7 +120,8 @@ DEFAULT_BOT_CATALOG = [
         "risk_level": "medium",
         "route": "/bots/precision-classic",
         "icon_key": "target",
-        "sort_order": 12,
+        "sort_order": 9,
+        "is_enabled": True,
     },
 ]
 
@@ -168,7 +143,7 @@ DEFAULT_ANNOUNCEMENTS = [
 DEFAULT_SETTINGS = {
     "platform_name": "Trade Insight",
     "default_stake": "1.0",
-    "max_stake": "500.0",
+    "max_stake": "5000.0",
     "default_take_profit": "10.0",
     "default_stop_loss": "10.0",
     "maintenance_mode": "false",
@@ -224,11 +199,31 @@ DEFAULT_COPY_STRATEGIES = [
 
 
 async def seed_initial_data(db: AsyncSession) -> None:
-    """Idempotently seed initial tool catalog, copy strategies, announcements, and settings."""
-    existing_bots = (await db.execute(select(BotCatalogItem.id).limit(1))).first()
-    if not existing_bots:
-        for item in DEFAULT_BOT_CATALOG:
+    """Idempotently sync the 9 active bots catalog, copy strategies, announcements, and settings."""
+    existing_catalog = {
+        row.slug: row
+        for row in (await db.execute(select(BotCatalogItem))).scalars().all()
+    }
+    for slug in REMOVED_BOT_SLUGS:
+        removed_row = existing_catalog.get(slug)
+        if removed_row and removed_row.is_enabled:
+            removed_row.is_enabled = False
+
+    for item in DEFAULT_BOT_CATALOG:
+        row = existing_catalog.get(item["slug"])
+        if not row:
             db.add(BotCatalogItem(**item))
+        else:
+            row.name = item["name"]
+            row.tagline = item["tagline"]
+            row.category = item["category"]
+            row.contract_type = item["contract_type"]
+            row.badge = item["badge"]
+            row.risk_level = item["risk_level"]
+            row.route = item["route"]
+            row.icon_key = item["icon_key"]
+            row.sort_order = item["sort_order"]
+            row.is_enabled = True
 
     existing_copy = (await db.execute(select(CopyStrategy.id).limit(1))).first()
     if not existing_copy:
@@ -240,9 +235,13 @@ async def seed_initial_data(db: AsyncSession) -> None:
         for item in DEFAULT_ANNOUNCEMENTS:
             db.add(PlatformAnnouncement(**item))
 
-    existing_settings = (await db.execute(select(SiteSetting.key).limit(1))).first()
-    if not existing_settings:
-        for k, v in DEFAULT_SETTINGS.items():
+    existing_settings = {
+        row.key: row for row in (await db.execute(select(SiteSetting))).scalars().all()
+    }
+    for k, v in DEFAULT_SETTINGS.items():
+        if k not in existing_settings:
             db.add(SiteSetting(key=k, value=v))
+        elif k == "max_stake" and existing_settings[k].value == "500.0":
+            existing_settings[k].value = v
 
     await db.commit()

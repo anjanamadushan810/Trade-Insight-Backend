@@ -2,6 +2,14 @@ from functools import lru_cache
 from typing import List
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+_INSECURE_SECRET_MARKERS = {
+    "dev-only-change-this-trade-insight-jwt-secret-key",
+    "dev-only-change-this-32-byte-aes-gcm-secret-key!",
+    "changeme",
+    "secret",
+    "",
+}
+
 
 class Settings(BaseSettings):
     """Typed environment configuration for Trade Insight Backend."""
@@ -25,6 +33,7 @@ class Settings(BaseSettings):
 
     JWT_SECRET_KEY: str = "dev-only-change-this-trade-insight-jwt-secret-key"
     JWT_ALGORITHM: str = "HS256"
+    JWT_ISSUER: str = "trade-insight-api"
     JWT_ACCESS_EXPIRE_MINUTES: int = 30
     JWT_REFRESH_EXPIRE_DAYS: int = 7
     AUTH_ENCRYPTION_KEY: str = "dev-only-change-this-32-byte-aes-gcm-secret-key!"
@@ -39,6 +48,25 @@ class Settings(BaseSettings):
     @property
     def cors_origin_list(self) -> List[str]:
         return [origin.strip() for origin in self.CORS_ORIGINS.split(",") if origin.strip()]
+
+
+def validate_runtime_security(cfg: Settings) -> None:
+    """Fail closed if insecure development secrets or flags are left enabled outside development."""
+    if cfg.ENVIRONMENT.strip().lower() == "development":
+        return
+
+    if cfg.JWT_SECRET_KEY.strip() in _INSECURE_SECRET_MARKERS or len(cfg.JWT_SECRET_KEY.strip()) < 32:
+        raise RuntimeError(
+            "Security error: JWT_SECRET_KEY must be replaced with a >=32-character secret outside development."
+        )
+    if cfg.AUTH_ENCRYPTION_KEY.strip() in _INSECURE_SECRET_MARKERS or len(cfg.AUTH_ENCRYPTION_KEY.strip()) < 32:
+        raise RuntimeError(
+            "Security error: AUTH_ENCRYPTION_KEY must be replaced with a >=32-character secret outside development."
+        )
+    if cfg.DEBUG:
+        raise RuntimeError("Security error: DEBUG must be False outside development.")
+    if "*" in cfg.cors_origin_list:
+        raise RuntimeError("Security error: Wildcard CORS origin '*' is forbidden outside development.")
 
 
 @lru_cache

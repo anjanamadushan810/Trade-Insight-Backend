@@ -40,6 +40,7 @@ class DerivAccount(Base):
     token_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     needs_reconnect: Mapped[bool] = mapped_column(Boolean, default=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=False)
+    sandbox_balance: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
 
     user: Mapped["User"] = relationship(back_populates="accounts")
@@ -72,6 +73,8 @@ class BotSession(Base):
     mode: Mapped[str] = mapped_column(String(24), default="server")  # server | cloud_pilot
     market: Mapped[str] = mapped_column(String(32), default="1HZ100V")
     config_json: Mapped[str] = mapped_column(Text, default="{}")
+    strategy_config_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    recovery_state_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     stake: Mapped[float] = mapped_column(Float, default=1.0)
     take_profit: Mapped[float] = mapped_column(Float, default=10.0)
     stop_loss: Mapped[float] = mapped_column(Float, default=10.0)
@@ -91,9 +94,14 @@ class TradeLog(Base):
         ForeignKey("bot_sessions.id", ondelete="SET NULL"), nullable=True, index=True
     )
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    bot_slug: Mapped[Optional[str]] = mapped_column(String(64), index=True, nullable=True)
+    account_login_id: Mapped[Optional[str]] = mapped_column(String(64), index=True, nullable=True)
     deriv_contract_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
     market: Mapped[str] = mapped_column(String(32))
     contract_type: Mapped[str] = mapped_column(String(32))
+    barrier: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    duration: Mapped[int] = mapped_column(Integer, default=1)
+    duration_unit: Mapped[str] = mapped_column(String(8), default="t")
     buy_price: Mapped[float] = mapped_column(Float)
     payout: Mapped[float] = mapped_column(Float, default=0.0)
     profit: Mapped[float] = mapped_column(Float, default=0.0)
@@ -168,3 +176,21 @@ class SiteSetting(Base):
     key: Mapped[str] = mapped_column(String(80), primary_key=True)
     value: Mapped[str] = mapped_column(Text, default="")
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+
+
+class AuditLog(Base):
+    """Immutable audit log for security- and money-critical user actions."""
+
+    __tablename__ = "audit_logs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    user_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    action: Mapped[str] = mapped_column(String(64), index=True)
+    resource_type: Mapped[str] = mapped_column(String(48))
+    resource_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    account_login_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    ip_address: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    detail_json: Mapped[str] = mapped_column(Text, default="{}")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, index=True)

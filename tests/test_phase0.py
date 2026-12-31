@@ -28,7 +28,19 @@ def test_health_bootstrap_and_admin_stub():
             assert bootstrap.status_code == 200
             data = bootstrap.json()
             assert data["platform_name"] == "Trade Insight"
-            assert len(data["tools"]) == 12
+            assert len(data["tools"]) == 9
+            slugs = {t["slug"] for t in data["tools"]}
+            assert slugs == {
+                "digit-pulse",
+                "multi-strike",
+                "matrix-grid",
+                "digit-pad",
+                "precision-strike",
+                "twin-execution",
+                "growth-engine",
+                "strategy-vault",
+                "precision-classic",
+            }
             assert len(data["announcements"]) >= 2
 
             # Admin stub must block unauthenticated and non-admin callers

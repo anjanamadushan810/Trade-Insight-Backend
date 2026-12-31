@@ -14,11 +14,11 @@ def test_phase5_cloud_pilot_copy_trading_signals_and_store():
             sess = client.post("/api/v1/deriv/oauth/demo-session").json()
             headers = {"Authorization": f"Bearer {sess['access_token']}"}
 
-            # 1. Cloud Pilot Start -> Pause -> Resume -> Stop
+            # 1. Server-side Cloud Mode Start -> Pause -> Resume -> Stop (using active bot slug)
             cp = client.post(
                 "/api/v1/bots/start",
                 json={
-                    "bot_slug": "cloud-pilot",
+                    "bot_slug": "precision-strike",
                     "mode": "cloud_pilot",
                     "market": "1HZ100V",
                     "contract_type": "CALL",
