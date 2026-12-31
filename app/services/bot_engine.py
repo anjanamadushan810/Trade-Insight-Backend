@@ -16,6 +16,15 @@ from app.services.bot_names import get_bot_display_name
 from app.services.deriv_server_client import DerivAuthError, execute_deriv_contract
 from app.services.recovery_math import MAX_DERIV_STAKE
 from app.services.risk_guard import check_session_limits, compute_next_stake
+from app.services.strategies import (
+    CycleBasketManager,
+    DigitFrequencyEvaluator,
+    PatternVaultEvaluator,
+    StraddleCompressionEvaluator,
+    VirtualHookTracker,
+)
+from app.services.strategies.accumulator_runner import execute_accumulator_with_target
+from app.services.tick_hub import tick_hub
 from app.ws.connection_manager import ws_manager
 
 MAX_CONCURRENT_BOTS_PER_USER = 5
@@ -236,6 +245,9 @@ class BotEngine:
                 mode=config.mode,
                 market=config.market,
                 config_json=json.dumps(config.model_dump()),
+                strategy_config_json=json.dumps(
+                    config.strategy_config.model_dump() if config.strategy_config else {}
+                ),
                 recovery_state_json=json.dumps(initial_recovery),
                 stake=config.stake,
                 take_profit=config.take_profit,
@@ -416,6 +428,99 @@ class BotEngine:
             },
         )
 
+    @staticmethod
+    def _evaluate_tick_signal(config: BotStartIn) -> tuple[bool, str, Optional[str], str]:
+        """Evaluate configured tick-driven strategy; falls back smoothly in offline sandbox."""
+        sc = config.strategy_config
+        if not sc or sc.driver in ("immediate", "matrix_cycle", "accumulator", "straddle"):
+            return True, config.contract_type, config.barrier, "Direct strategy entry"
+
+        ticks = tick_hub.get_recent_ticks(config.market, sc.tick_window)
+        if len(ticks) < 5:
+            return True, config.contract_type, config.barrier, "Offline/warmup fallback entry"
+
+        if sc.driver == "digit_frequency":
+            barrier_digit = int(config.barrier) if (config.barrier and config.barrier.isdigit()) else 4
+            dec = DigitFrequencyEvaluator.evaluate(
+                ticks,
+                freq_mode=sc.freq_mode,
+                barrier_digit=barrier_digit,
+                min_confidence=sc.min_confidence,
+            )
+            return dec.should_enter, dec.contract_type, dec.barrier, dec.reason
+
+        if sc.driver == "pattern_vault":
+            dec = PatternVaultEvaluator.match_sequence(
+                ticks,
+                pattern_tokens=sc.pattern_tokens or ["E", "E"],
+                action_contract=config.contract_type,
+                alphabet=sc.pattern_alphabet,
+                barrier=config.barrier,
+            )
+            return dec.should_enter, dec.contract_type, dec.barrier, dec.reason
+
+        if sc.driver == "zigzag":
+            alpha = "RF" if config.contract_type in ("CALL", "PUT") else "EO"
+            dec = PatternVaultEvaluator.match_zigzag(
+                ticks,
+                zigzag_length=sc.zigzag_length,
+                alphabet=alpha,
+            )
+            return dec.should_enter, dec.contract_type, dec.barrier, dec.reason
+
+        return True, config.contract_type, config.barrier, "Default entry"
+
+    async def _execute_single_leg(
+        self,
+        *,
+        is_sandbox: bool,
+        oauth_token: str,
+        market: str,
+        contract_type: str,
+        stake: float,
+        duration: int,
+        duration_unit: str,
+        currency: str,
+        barrier: Optional[str],
+        growth_rate: Optional[float],
+        accu_target_profit: Optional[float] = None,
+        accu_target_ticks: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        if contract_type == "ACCU":
+            if is_sandbox:
+                await asyncio.sleep(0.55)
+            return await execute_accumulator_with_target(
+                is_sandbox=is_sandbox,
+                oauth_token=oauth_token,
+                symbol=market,
+                stake=stake,
+                currency=currency,
+                growth_rate=growth_rate or 0.03,
+                target_profit=accu_target_profit,
+                target_ticks=accu_target_ticks or 4,
+            )
+
+        if is_sandbox:
+            await asyncio.sleep(0.65)
+            return self.simulate_contract_outcome(
+                contract_type=contract_type,
+                stake=stake,
+                barrier=barrier,
+                growth_rate=growth_rate,
+            )
+
+        return await execute_deriv_contract(
+            oauth_token=oauth_token,
+            symbol=market,
+            contract_type=contract_type,
+            amount=stake,
+            duration=duration,
+            duration_unit=duration_unit,
+            currency=currency,
+            barrier=barrier,
+            growth_rate=growth_rate,
+        )
+
     async def _run_loop(
         self,
         session_id: int,
@@ -427,6 +532,28 @@ class BotEngine:
         step = 0
         cum_loss = 0.0
         consecutive_losses = 0
+        sc = config.strategy_config
+        driver = sc.driver if sc else "immediate"
+        virtual_hook = (
+            VirtualHookTracker(
+                threshold=sc.virtual_loss_threshold,
+                back_to_virtual_on_win=sc.back_to_virtual_on_win,
+            )
+            if sc and sc.virtual_loss_threshold > 0
+            else None
+        )
+        cycle_manager = (
+            CycleBasketManager(
+                markets=sc.basket_markets or [config.market],
+                base_stake=config.stake,
+                contract_type=config.contract_type,
+                barrier=config.barrier,
+                cycle_recovery=sc.cycle_recovery,
+                max_stake=MAX_DERIV_STAKE,
+            )
+            if driver == "matrix_cycle"
+            else None
+        )
 
         try:
             async with AsyncSessionLocal() as db:
@@ -440,6 +567,8 @@ class BotEngine:
                     await db.execute(select(SiteSetting).where(SiteSetting.key == "max_stake"))
                 ).scalar_one_or_none()
                 max_stake_cap = float(max_stake_setting.value) if max_stake_setting else MAX_DERIV_STAKE
+                if cycle_manager:
+                    cycle_manager.max_stake = min(MAX_DERIV_STAKE, max_stake_cap)
 
             if not acc:
                 return
@@ -457,7 +586,7 @@ class BotEngine:
             bot_label = get_bot_display_name(config.bot_slug) or config.bot_slug
             await ws_manager.emit_console_log(
                 user_id,
-                f"{bot_label} #{session_id} started on {config.market} ({config.contract_type} · {config.strategy.upper()} · Base ${config.stake:.2f})",
+                f"{bot_label} #{session_id} started on {config.market} ({config.contract_type} · {driver.upper()} · Base ${config.stake:.2f})",
                 level="success",
                 category="trades",
             )
@@ -467,7 +596,7 @@ class BotEngine:
                 if rt:
                     await rt.pause_event.wait()
 
-                # 1. Analyzing phase
+                # 1. Analyzing phase & Strategy Driver Evaluation
                 await self._broadcast_bot_status(
                     user_id=user_id,
                     session_row=session_row,
@@ -476,77 +605,178 @@ class BotEngine:
                     step=step,
                     cum_loss=cum_loss,
                 )
+
+                should_enter, active_ctype, active_barrier, reason = self._evaluate_tick_signal(config)
+                if not should_enter:
+                    await asyncio.sleep(0.6)
+                    continue
+
+                if virtual_hook and not virtual_hook.armed_live:
+                    sim_v = self.simulate_contract_outcome(
+                        contract_type=active_ctype,
+                        stake=config.stake,
+                        barrier=active_barrier,
+                        growth_rate=config.growth_rate,
+                    )
+                    armed = virtual_hook.record_virtual_outcome(sim_v["status"] == "won")
+                    await ws_manager.emit_console_log(
+                        user_id,
+                        f"[{bot_label}] Virtual Hook {virtual_hook.virtual_loss_streak}/{virtual_hook.threshold} ({'ARMED' if armed else 'SHADOW'})",
+                        level="info" if not armed else "warn",
+                        category="trades",
+                    )
+                    if not armed:
+                        await asyncio.sleep(0.6)
+                        continue
+
                 await ws_manager.emit_console_log(
                     user_id,
-                    f"Analyzing {config.market} ticks (Stake ${current_stake:.2f} · Step {step + 1}/{config.max_steps})...",
+                    f"Analyzing {config.market} ({reason} · Stake ${current_stake:.2f} · Step {step + 1}/{config.max_steps})...",
                     level="info",
                     category="trades",
                 )
-                await asyncio.sleep(1.2 if is_sandbox else 0.6)
+                await asyncio.sleep(0.5 if is_sandbox else 0.35)
 
-                # 2. Open trade phase
+                # 2. Open trade phase (single, matrix_cycle basket, or straddle pair)
                 await self._broadcast_bot_status(
                     user_id=user_id,
                     session_row=session_row,
                     phase="open_trade",
                     current_stake=current_stake,
                     step=step,
+                    cum_loss=cum_loss,
                 )
 
-                if is_sandbox:
-                    await asyncio.sleep(1.1)
-                    trade_result = self.simulate_contract_outcome(
-                        contract_type=config.contract_type,
-                        stake=current_stake,
-                        barrier=config.barrier,
-                        growth_rate=config.growth_rate,
+                settled_legs: List[tuple[str, str, Optional[str], Dict[str, Any]]] = []
+                if cycle_manager:
+                    active_legs = cycle_manager.get_active_legs()
+                    leg_results = await asyncio.gather(
+                        *[
+                            self._execute_single_leg(
+                                is_sandbox=is_sandbox,
+                                oauth_token=token_plain,
+                                market=leg.market,
+                                contract_type=cycle_manager.contract_type,
+                                stake=leg.next_stake,
+                                duration=config.duration,
+                                duration_unit=config.duration_unit,
+                                currency=acc.currency,
+                                barrier=cycle_manager.barrier,
+                                growth_rate=config.growth_rate,
+                            )
+                            for leg in active_legs
+                        ]
                     )
+                    outcomes: Dict[str, float] = {}
+                    for leg, res in zip(active_legs, leg_results):
+                        settled_legs.append(
+                            (leg.market, cycle_manager.contract_type, cycle_manager.barrier, res)
+                        )
+                        outcomes[leg.market] = float(res["profit"])
+                    cycle_done = cycle_manager.record_outcomes(outcomes)
+                    if cycle_done:
+                        await ws_manager.emit_console_log(
+                            user_id,
+                            f"[{bot_label}] All {len(cycle_manager.legs)} cycle markets won! Starting new cycle.",
+                            level="success",
+                            category="trades",
+                        )
+                elif driver == "straddle":
+                    offset = (sc.straddle_offset if sc and sc.straddle_offset else "0.25").lstrip("+-")
+                    ticks = tick_hub.get_recent_ticks(config.market, sc.tick_window if sc else 20)
+                    compressed, up_b, low_b, _ = StraddleCompressionEvaluator.evaluate(
+                        ticks,
+                        offset=offset,
+                        window=min(30, sc.tick_window if sc else 20),
+                        max_compression_pct=sc.max_compression_pct if sc else 0.003,
+                    )
+                    if len(ticks) >= 20 and not compressed:
+                        await asyncio.sleep(0.5)
+                        continue
+                    pair_res = await asyncio.gather(
+                        self._execute_single_leg(
+                            is_sandbox=is_sandbox,
+                            oauth_token=token_plain,
+                            market=config.market,
+                            contract_type="CALL",
+                            stake=current_stake,
+                            duration=config.duration,
+                            duration_unit=config.duration_unit,
+                            currency=acc.currency,
+                            barrier=up_b,
+                            growth_rate=None,
+                        ),
+                        self._execute_single_leg(
+                            is_sandbox=is_sandbox,
+                            oauth_token=token_plain,
+                            market=config.market,
+                            contract_type="PUT",
+                            stake=current_stake,
+                            duration=config.duration,
+                            duration_unit=config.duration_unit,
+                            currency=acc.currency,
+                            barrier=low_b,
+                            growth_rate=None,
+                        ),
+                    )
+                    settled_legs.append((config.market, "CALL", up_b, pair_res[0]))
+                    settled_legs.append((config.market, "PUT", low_b, pair_res[1]))
                 else:
-                    trade_result = await execute_deriv_contract(
+                    single_res = await self._execute_single_leg(
+                        is_sandbox=is_sandbox,
                         oauth_token=token_plain,
-                        symbol=config.market,
-                        contract_type=config.contract_type,
-                        amount=current_stake,
+                        market=config.market,
+                        contract_type=active_ctype,
+                        stake=current_stake,
                         duration=config.duration,
                         duration_unit=config.duration_unit,
                         currency=acc.currency,
-                        barrier=config.barrier,
+                        barrier=active_barrier,
                         growth_rate=config.growth_rate,
+                        accu_target_profit=sc.accu_target_profit if sc else None,
+                        accu_target_ticks=sc.accu_target_ticks if sc else None,
                     )
+                    settled_legs.append((config.market, active_ctype, active_barrier, single_res))
 
-                won = trade_result["status"] == "won"
-                profit = float(trade_result["profit"])
+                round_profit = round(sum(float(r["profit"]) for _, _, _, r in settled_legs), 2)
+                won = round_profit > 0 if driver == "straddle" else (round_profit >= 0)
+                if virtual_hook:
+                    virtual_hook.record_live_outcome(won)
                 consecutive_losses = 0 if won else consecutive_losses + 1
-                cum_loss = 0.0 if won else round(cum_loss + abs(profit), 2)
+                cum_loss = 0.0 if won else round(cum_loss + abs(round_profit), 2)
 
-                # 3. Persist TradeLog & update BotSession
+                # 3. Persist TradeLogs & update BotSession
+                last_saved_row: Optional[TradeLog] = None
                 async with AsyncSessionLocal() as db:
-                    trade_row = TradeLog(
-                        session_id=session_id,
-                        user_id=user_id,
-                        bot_slug=config.bot_slug,
-                        account_login_id=acc.login_id,
-                        deriv_contract_id=str(trade_result["contract_id"]),
-                        market=config.market,
-                        contract_type=config.contract_type,
-                        barrier=config.barrier,
-                        duration=config.duration,
-                        duration_unit=config.duration_unit,
-                        buy_price=float(trade_result["buy_price"]),
-                        payout=float(trade_result["payout"]),
-                        profit=profit,
-                        status=trade_result["status"],
-                        settled_at=datetime.now(timezone.utc),
-                    )
-                    db.add(trade_row)
+                    for mkt, ctype, bar, res in settled_legs:
+                        trade_row = TradeLog(
+                            session_id=session_id,
+                            user_id=user_id,
+                            bot_slug=config.bot_slug,
+                            account_login_id=acc.login_id,
+                            deriv_contract_id=str(res["contract_id"]),
+                            market=mkt,
+                            contract_type=ctype,
+                            barrier=bar,
+                            duration=config.duration,
+                            duration_unit=config.duration_unit,
+                            buy_price=float(res["buy_price"]),
+                            payout=float(res["payout"]),
+                            profit=float(res["profit"]),
+                            status=res["status"],
+                            settled_at=datetime.now(timezone.utc),
+                        )
+                        db.add(trade_row)
+                        last_saved_row = trade_row
 
                     session_row = (
                         await db.execute(select(BotSession).where(BotSession.id == session_id))
                     ).scalar_one()
-                    session_row.net_pnl = round(session_row.net_pnl + profit, 2)
-                    session_row.trades_count += 1
-                    if won:
-                        session_row.wins_count += 1
+                    session_row.net_pnl = round(session_row.net_pnl + round_profit, 2)
+                    session_row.trades_count += len(settled_legs)
+                    session_row.wins_count += sum(
+                        1 for _, _, _, r in settled_legs if r["status"] == "won"
+                    )
 
                     updated_sandbox_bal: Optional[float] = None
                     if is_sandbox:
@@ -554,13 +784,16 @@ class BotEngine:
                             await db.execute(select(DerivAccount).where(DerivAccount.id == account_id))
                         ).scalar_one_or_none()
                         if acc_db:
-                            updated_sandbox_bal = await self.credit_sandbox_balance_db(db, acc_db, profit)
+                            updated_sandbox_bal = await self.credit_sandbox_balance_db(db, acc_db, round_profit)
                         else:
-                            updated_sandbox_bal = self.credit_sandbox_balance(acc.login_id, acc.account_type, profit)
+                            updated_sandbox_bal = self.credit_sandbox_balance(
+                                acc.login_id, acc.account_type, round_profit
+                            )
 
                     await db.commit()
                     await db.refresh(session_row)
-                    await db.refresh(trade_row)
+                    if last_saved_row is not None:
+                        await db.refresh(last_saved_row)
 
                 if is_sandbox and updated_sandbox_bal is not None:
                     await ws_manager.send_user_event(
@@ -577,9 +810,11 @@ class BotEngine:
                         },
                     )
 
+                trade_row = last_saved_row
+                profit = round_profit
                 await ws_manager.emit_console_log(
                     user_id,
-                    f"{'WON' if won else 'LOST'} #{trade_result['contract_id']} ({config.contract_type}) · {profit:+.2f} {acc.currency} · Session P/L: {session_row.net_pnl:+.2f}",
+                    f"{'WON' if won else 'LOST'} #{trade_row.deriv_contract_id if trade_row else '-'} ({active_ctype}) · {profit:+.2f} {acc.currency} · Session P/L: {session_row.net_pnl:+.2f}",
                     level="success" if won else "warn",
                     category="trades",
                 )

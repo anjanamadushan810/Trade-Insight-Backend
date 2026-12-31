@@ -114,6 +114,29 @@ def validate_bot_launch(
             detail="Stop Loss must be greater than or equal to Base Stake.",
         )
     _validate_barrier(payload.contract_type, payload.barrier)
+    if payload.strategy_config:
+        sc = payload.strategy_config
+        if sc.basket_markets:
+            for mkt in sc.basket_markets:
+                if mkt not in ALLOWED_MARKETS:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"Unsupported basket market '{mkt}'.",
+                    )
+        if sc.straddle_offset is not None:
+            clean = sc.straddle_offset.lstrip("+-")
+            if not re.match(r"^\d+(?:\.\d{1,6})?$", clean) or float(clean) <= 0:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Invalid straddle_offset format; expected positive numeric offset.",
+                )
+        if sc.pattern_tokens:
+            allowed_tok = {"E", "O", "R", "F", "U"}
+            if any(tok.upper() not in allowed_tok for tok in sc.pattern_tokens):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Pattern tokens must be E, O, R, F, or U.",
+                )
     if account_type == "real" and not payload.confirm_real:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

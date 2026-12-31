@@ -151,6 +151,8 @@ class PooledDerivSession:
         currency: str = "USD",
         barrier: Optional[str] = None,
         growth_rate: Optional[float] = None,
+        accu_target_profit: Optional[float] = None,
+        accu_target_ticks: Optional[int] = None,
         settlement_timeout: float = 90.0,
     ) -> Dict[str, Any]:
         await self.ensure_connected()
@@ -181,6 +183,7 @@ class PooledDerivSession:
 
         queue: asyncio.Queue[Dict[str, Any]] = asyncio.Queue(maxsize=64)
         self._contract_queues[contract_id] = queue
+        sell_sent = False
         try:
             sub_resp = await self.request(
                 {
@@ -203,6 +206,24 @@ class PooledDerivSession:
                     raise ValueError(poc["error"].get("message", "Contract tracking error"))
                 if int(poc.get("is_sold", 0)) == 1:
                     return self._format_settled_contract(contract_id, buy_price, poc)
+
+                if contract_type == "ACCU" and not sell_sent and (
+                    accu_target_profit is not None or accu_target_ticks is not None
+                ):
+                    cur_profit = float(poc.get("profit", 0.0))
+                    tick_cnt = int(
+                        poc.get("tick_count")
+                        or len(poc.get("tick_stream") or [])
+                    )
+                    hit_tp = accu_target_profit is not None and cur_profit >= accu_target_profit
+                    hit_ticks = accu_target_ticks is not None and tick_cnt >= accu_target_ticks
+                    if hit_tp or hit_ticks:
+                        sell_sent = True
+                        try:
+                            await self.sell_contract(contract_id, price=0.0)
+                        except ValueError:
+                            # Contract may have settled simultaneously; keep awaiting is_sold
+                            pass
         except asyncio.TimeoutError as exc:
             raise ValueError(f"Timed out awaiting settlement for contract {contract_id}") from exc
         finally:
@@ -393,6 +414,8 @@ class DerivSessionPool:
         currency: str = "USD",
         barrier: Optional[str] = None,
         growth_rate: Optional[float] = None,
+        accu_target_profit: Optional[float] = None,
+        accu_target_ticks: Optional[int] = None,
         app_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         sess = await self.get_session(oauth_token, app_id=app_id)
@@ -405,6 +428,8 @@ class DerivSessionPool:
             currency=currency,
             barrier=barrier,
             growth_rate=growth_rate,
+            accu_target_profit=accu_target_profit,
+            accu_target_ticks=accu_target_ticks,
         )
 
     async def sell_contract(

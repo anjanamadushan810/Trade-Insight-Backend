@@ -57,6 +57,8 @@ async def execute_deriv_contract(
     currency: str = "USD",
     barrier: Optional[str] = None,
     growth_rate: Optional[float] = None,
+    accu_target_profit: Optional[float] = None,
+    accu_target_ticks: Optional[int] = None,
     app_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
@@ -73,6 +75,8 @@ async def execute_deriv_contract(
         currency=currency,
         barrier=barrier,
         growth_rate=growth_rate,
+        accu_target_profit=accu_target_profit,
+        accu_target_ticks=accu_target_ticks,
         app_id=app_id,
     )
 

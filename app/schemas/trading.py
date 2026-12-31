@@ -16,6 +16,32 @@ ContractTypeLiteral = Literal[
 ]
 
 
+class StrategyConfigIn(BaseModel):
+    driver: Literal[
+        "immediate",
+        "digit_frequency",
+        "pattern_vault",
+        "zigzag",
+        "straddle",
+        "matrix_cycle",
+        "accumulator",
+    ] = "immediate"
+    tick_window: int = Field(default=100, ge=5, le=1000)
+    freq_mode: Literal["coldest_differs", "hot_matches", "over_under_bias", "even_odd_bias"] = "coldest_differs"
+    min_confidence: float = Field(default=0.55, ge=0.0, le=1.0)
+    pattern_tokens: Optional[List[str]] = Field(default=None, max_length=12)
+    pattern_alphabet: Literal["EO", "RF", "OU"] = "EO"
+    zigzag_length: int = Field(default=4, ge=2, le=12)
+    virtual_loss_threshold: int = Field(default=0, ge=0, le=10)
+    back_to_virtual_on_win: bool = True
+    basket_markets: Optional[List[str]] = Field(default=None, max_length=20)
+    cycle_recovery: bool = True
+    straddle_offset: Optional[str] = Field(default=None, max_length=20)
+    max_compression_pct: float = Field(default=0.003, gt=0, le=0.25)
+    accu_target_profit: Optional[float] = Field(default=None, gt=0, le=5000.0)
+    accu_target_ticks: Optional[int] = Field(default=None, ge=1, le=100)
+
+
 class BotStartIn(BaseModel):
     bot_slug: str = Field(default="ai-auto-trader", min_length=2, max_length=64, pattern=r"^[a-z0-9-]+$")
     mode: Literal["server", "cloud_pilot"] = "server"
@@ -31,6 +57,7 @@ class BotStartIn(BaseModel):
     max_steps: int = Field(default=5, ge=1, le=100)
     barrier: Optional[str] = Field(default=None, max_length=32)
     growth_rate: Optional[float] = Field(default=None, ge=0.01, le=0.05)
+    strategy_config: Optional[StrategyConfigIn] = None
     confirm_real: bool = False
 
 
