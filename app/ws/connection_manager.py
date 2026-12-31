@@ -4,9 +4,11 @@ from typing import Any, Dict, Set
 
 from fastapi import WebSocket
 
+from app.services.redis_bridge import redis_bridge
+
 
 class UserConnectionManager:
-    """Manages Tier-B authenticated WebSocket channels per user_id."""
+    """Manages Tier-B authenticated WebSocket channels per user_id (with optional Redis fan-out)."""
 
     def __init__(self) -> None:
         self._channels: Dict[str, Dict[int, Set[WebSocket]]] = defaultdict(lambda: defaultdict(set))
@@ -22,13 +24,20 @@ class UserConnectionManager:
             if not conns:
                 self._channels[channel].pop(user_id, None)
 
-    async def send_user_event(self, channel: str, user_id: int, payload: Dict[str, Any]) -> None:
+    async def deliver_local(self, channel: str, user_id: int, payload: Dict[str, Any]) -> None:
         conns = list(self._channels[channel].get(user_id, set()))
         for ws in conns:
             try:
                 await ws.send_json(payload)
             except Exception:
                 self.disconnect(channel, user_id, ws)
+
+    async def send_user_event(self, channel: str, user_id: int, payload: Dict[str, Any]) -> None:
+        if redis_bridge.active:
+            published = await redis_bridge.publish_user_event(channel, user_id, payload)
+            if published:
+                return
+        await self.deliver_local(channel, user_id, payload)
 
     async def emit_console_log(
         self,

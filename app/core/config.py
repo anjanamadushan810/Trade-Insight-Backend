@@ -46,6 +46,8 @@ class Settings(BaseSettings):
     DERIV_WS_V3_URL: str = "wss://ws.derivws.com/websockets/v3"
     DERIV_WS_TIMEOUT_SECONDS: float = 12.0
     ENABLE_LIVE_TICK_HUB: bool = False
+    ENABLE_REDIS_PUBSUB: bool = False
+    RATE_LIMIT_ENABLED: bool = True
 
     @property
     def cors_origin_list(self) -> List[str]:

@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.core.deps import get_current_user
+from app.core.rate_limiter import enforce_user_rate_limit
 from app.core.security import decrypt_secret
 from app.models.domain import DerivAccount, SiteSetting, TradeLog, User
 from app.schemas.trading import (
@@ -67,7 +68,7 @@ def _active_account(user: User) -> DerivAccount | None:
 async def execute_instant_trade(
     payload: InstantTradeIn,
     request: Request,
-    user: User = Depends(get_current_user),
+    user: User = Depends(enforce_user_rate_limit("trade_execute", 60, 60)),
     db: AsyncSession = Depends(get_db),
 ) -> TradeLogOut:
     """Execute a single instant trade from Digit Pulse, Quick Digit Pad, or manual pads."""
@@ -203,7 +204,7 @@ async def execute_instant_trade(
 async def execute_batch_trades(
     payload: BatchTradeIn,
     request: Request,
-    user: User = Depends(get_current_user),
+    user: User = Depends(enforce_user_rate_limit("trade_batch", 30, 60)),
     db: AsyncSession = Depends(get_db),
 ) -> BatchTradeOut:
     """Simultaneous multi-market / dual-leg execution for Multi-Strike, Matrix Grid & Twin Execution."""

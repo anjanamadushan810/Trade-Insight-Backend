@@ -1,5 +1,9 @@
+import hashlib
+import hmac
+import secrets
+import time
 from datetime import datetime, timedelta, timezone
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -10,7 +14,8 @@ from sqlalchemy.orm import selectinload
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.deps import get_current_user
-from app.core.security import create_jwt_token, encrypt_secret
+from app.core.rate_limiter import enforce_ip_rate_limit
+from app.core.security import create_jwt_token, encrypt_secret, hash_fingerprint
 from app.models.domain import DerivAccount, DerivApp, User
 from app.schemas.auth import (
     AuthSessionOut,
@@ -29,6 +34,64 @@ settings = get_settings()
 
 DERIV_AUTHORIZE_URL = "https://auth.deriv.com/oauth2/auth"
 DERIV_TOKEN_URL = "https://auth.deriv.com/oauth2/token"
+
+_CONSUMED_OAUTH_TOKENS: Dict[str, float] = {}
+
+
+def _prune_consumed_oauth(now: float) -> None:
+    for k, exp in list(_CONSUMED_OAUTH_TOKENS.items()):
+        if exp <= now:
+            _CONSUMED_OAUTH_TOKENS.pop(k, None)
+
+
+def issue_signed_oauth_state(ttl_seconds: int = 600) -> str:
+    """Issue a short-lived HMAC-signed PKCE state token for CSRF and replay protection."""
+    nonce = secrets.token_hex(16)
+    exp = int(time.time()) + ttl_seconds
+    payload = f"{nonce}.{exp}"
+    sig = hmac.new(
+        settings.JWT_SECRET_KEY.encode("utf-8"),
+        payload.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:24]
+    return f"{payload}.{sig}"
+
+
+def verify_and_consume_oauth_once(state: str, code: str) -> None:
+    """Enforce single-use anti-replay on OAuth state + authorization code."""
+    now = time.time()
+    _prune_consumed_oauth(now)
+
+    # Validate signed state if formatted as server-issued `nonce.exp.sig`
+    parts = state.split(".")
+    if len(parts) == 3:
+        nonce, exp_str, sig = parts
+        if not exp_str.isdigit() or int(exp_str) < int(now):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Expired OAuth PKCE state parameter.",
+            )
+        expected_sig = hmac.new(
+            settings.JWT_SECRET_KEY.encode("utf-8"),
+            f"{nonce}.{exp_str}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()[:24]
+        if not hmac.compare_digest(sig, expected_sig):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid OAuth PKCE state signature.",
+            )
+
+    state_key = f"st:{hash_fingerprint(state)}"
+    code_key = f"cd:{hash_fingerprint(code)}"
+    if state_key in _CONSUMED_OAUTH_TOKENS or code_key in _CONSUMED_OAUTH_TOKENS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="OAuth state or authorization code has already been used.",
+        )
+    exp_at = now + 600.0
+    _CONSUMED_OAUTH_TOKENS[state_key] = exp_at
+    _CONSUMED_OAUTH_TOKENS[code_key] = exp_at
 
 
 def build_user_profile(user: User) -> UserProfileOut:
@@ -101,6 +164,14 @@ async def get_deriv_oauth_client(db: AsyncSession = Depends(get_db)) -> DerivOAu
     )
 
 
+@router.get("/oauth/state")
+async def get_deriv_oauth_state(
+    _: None = Depends(enforce_ip_rate_limit("oauth_state", 30, 60)),
+) -> dict:
+    """Issue a server-signed, single-use PKCE state parameter."""
+    return {"state": issue_signed_oauth_state(), "expires_in": 600}
+
+
 @router.get("/apps", response_model=List[DerivAppOut])
 async def list_deriv_apps(db: AsyncSession = Depends(get_db)) -> List[DerivAppOut]:
     """List registered Deriv OAuth apps for multi-app / bot consent flows."""
@@ -140,6 +211,8 @@ async def _exchange_code_with_deriv(
 @router.post("/oauth/exchange", response_model=AuthSessionOut)
 async def exchange_deriv_oauth(
     body: DerivOAuthExchangeIn,
+    request: Request,
+    _: None = Depends(enforce_ip_rate_limit("oauth_exchange", 20, 60)),
     db: AsyncSession = Depends(get_db),
 ) -> AuthSessionOut:
     """Exchange Deriv PKCE auth code on backend, encrypt Deriv token, and issue Trade Insight JWT."""
@@ -150,6 +223,19 @@ async def exchange_deriv_oauth(
         )
 
     redirect_uri = body.redirect_uri or settings.DERIV_OAUTH_REDIRECT_URI
+    allowed_uris = {settings.DERIV_OAUTH_REDIRECT_URI}
+    db_uris = (
+        await db.execute(select(DerivApp.redirect_uri).where(DerivApp.is_active.is_(True)))
+    ).scalars().all()
+    allowed_uris.update(db_uris)
+    if redirect_uri not in allowed_uris:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Untrusted OAuth redirect_uri.",
+        )
+
+    verify_and_consume_oauth_once(body.state, body.code)
+
     token_data = await _exchange_code_with_deriv(
         code=body.code,
         code_verifier=body.code_verifier,
@@ -284,6 +370,7 @@ async def link_active_deriv_account(
 @router.post("/oauth/demo-session", response_model=AuthSessionOut)
 async def create_dev_sandbox_session(
     request: Request,
+    _: None = Depends(enforce_ip_rate_limit("demo_session", 40, 60)),
     db: AsyncSession = Depends(get_db),
 ) -> AuthSessionOut:
     """

@@ -21,7 +21,9 @@ from app.core.database import AsyncSessionLocal, Base, engine
 from app.core.seed import seed_initial_data
 from app.services.bot_engine import bot_engine
 from app.services.deriv_ws_pool import deriv_ws_pool
+from app.services.redis_bridge import redis_bridge
 from app.services.tick_hub import tick_hub
+from app.ws.connection_manager import ws_manager
 from app.ws.router import router as ws_router
 
 settings = get_settings()
@@ -61,12 +63,15 @@ async def lifespan(_: FastAPI):
         async with AsyncSessionLocal() as db:
             await seed_initial_data(db)
         await bot_engine.recover_orphaned_sessions()
+    if settings.ENABLE_REDIS_PUBSUB:
+        await redis_bridge.start(ws_manager.deliver_local)
     if settings.ENABLE_LIVE_TICK_HUB:
         tick_hub.start()
     yield
     await bot_engine.stop_all_sessions()
     await tick_hub.stop()
     await deriv_ws_pool.close_all()
+    await redis_bridge.stop()
     await engine.dispose()
 
 

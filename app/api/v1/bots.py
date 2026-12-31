@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.core.deps import get_current_user
+from app.core.rate_limiter import enforce_user_rate_limit
 from app.models.domain import BotSession, DerivAccount, SiteSetting, User
 from app.schemas.trading import BotSessionOut, BotStartIn
 from app.services.audit_service import extract_client_ip, record_audit_event
@@ -69,7 +70,7 @@ def _get_active_account(user: User) -> Optional[DerivAccount]:
 async def start_bot(
     payload: BotStartIn,
     request: Request,
-    user: User = Depends(get_current_user),
+    user: User = Depends(enforce_user_rate_limit("bot_start", 25, 60)),
     db: AsyncSession = Depends(get_db),
 ) -> BotSessionOut:
     acc = _get_active_account(user)
