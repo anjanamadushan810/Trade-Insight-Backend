@@ -11,7 +11,7 @@ from app.core.security import decrypt_secret
 from app.models.domain import BotSession, DerivAccount, SiteSetting, TradeLog, User
 from app.schemas.trading import BotStartIn
 from app.services.bot_names import get_bot_display_name
-from app.services.deriv_server_client import execute_deriv_contract
+from app.services.deriv_server_client import DerivAuthError, execute_deriv_contract
 from app.services.recovery_math import MAX_DERIV_STAKE
 from app.services.risk_guard import check_session_limits, compute_next_stake
 from app.ws.connection_manager import ws_manager
@@ -512,6 +512,47 @@ class BotEngine:
 
         except asyncio.CancelledError:
             raise
+        except DerivAuthError as exc:
+            async with AsyncSessionLocal() as db:
+                acc_row = (
+                    await db.execute(select(DerivAccount).where(DerivAccount.id == account_id))
+                ).scalar_one_or_none()
+                if acc_row:
+                    acc_row.needs_reconnect = True
+                    await ws_manager.send_user_event(
+                        "positions",
+                        user_id,
+                        {
+                            "type": "account_snapshot",
+                            "login_id": acc_row.login_id,
+                            "account_type": acc_row.account_type,
+                            "currency": acc_row.currency,
+                            "balance": 0.0,
+                            "needs_reconnect": True,
+                            "sandbox": False,
+                        },
+                    )
+                s = (
+                    await db.execute(select(BotSession).where(BotSession.id == session_id))
+                ).scalar_one_or_none()
+                if s:
+                    s.status = "error"
+                    s.ended_at = datetime.now(timezone.utc)
+                await db.commit()
+                if s:
+                    await self._broadcast_bot_status(
+                        user_id=user_id,
+                        session_row=s,
+                        phase="error",
+                        current_stake=current_stake,
+                        step=step,
+                    )
+            await ws_manager.emit_console_log(
+                user_id,
+                f"Bot session #{session_id} stopped — Deriv token expired: {exc}",
+                level="error",
+                category="trades",
+            )
         except Exception as exc:
             async with AsyncSessionLocal() as db:
                 s = (

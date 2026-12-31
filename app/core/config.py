@@ -44,6 +44,8 @@ class Settings(BaseSettings):
     DERIV_OAUTH_REDIRECT_URI: str = "http://localhost:3000/deriv/callback"
     DERIV_OAUTH_SCOPES: str = "trade account_manage"
     DERIV_WS_V3_URL: str = "wss://ws.derivws.com/websockets/v3"
+    DERIV_WS_TIMEOUT_SECONDS: float = 12.0
+    ENABLE_LIVE_TICK_HUB: bool = False
 
     @property
     def cors_origin_list(self) -> List[str]:

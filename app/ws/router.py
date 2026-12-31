@@ -9,7 +9,8 @@ from app.core.database import AsyncSessionLocal
 from app.core.security import decode_jwt_token, decrypt_secret, extract_token_subject_id
 from app.models.domain import BotSession, DerivAccount, User
 from app.services.bot_engine import bot_engine
-from app.services.deriv_server_client import fetch_deriv_balance_snapshot, fetch_deriv_proposal
+from app.services.deriv_server_client import DerivAuthError, fetch_deriv_balance_snapshot, fetch_deriv_proposal
+from app.services.deriv_ws_pool import deriv_ws_pool
 from app.ws.connection_manager import ws_manager
 
 router = APIRouter(tags=["websockets"])
@@ -43,6 +44,16 @@ def _active_account(user: User) -> Optional[DerivAccount]:
     return user.accounts[0] if user.accounts else None
 
 
+async def _mark_account_reconnect(account_id: int) -> None:
+    async with AsyncSessionLocal() as db:
+        row = (
+            await db.execute(select(DerivAccount).where(DerivAccount.id == account_id))
+        ).scalar_one_or_none()
+        if row and not row.needs_reconnect:
+            row.needs_reconnect = True
+            await db.commit()
+
+
 @router.websocket("/ws/positions")
 async def ws_positions(
     websocket: WebSocket,
@@ -54,6 +65,7 @@ async def ws_positions(
         return
 
     await ws_manager.connect("positions", user.id, websocket)
+    pooled_session = None
     try:
         acc = _active_account(user)
         if acc:
@@ -85,7 +97,26 @@ async def ws_positions(
                             "sandbox": False,
                         }
                     )
-                except ValueError:
+                    pooled_session = await deriv_ws_pool.get_session(token_plain)
+
+                    async def _on_live_balance(login_id: str, bal: float, ccy: str) -> None:
+                        await ws_manager.send_user_event(
+                            "positions",
+                            user.id,
+                            {
+                                "type": "account_snapshot",
+                                "login_id": login_id or acc.login_id,
+                                "account_type": acc.account_type,
+                                "currency": ccy or acc.currency,
+                                "balance": bal,
+                                "needs_reconnect": False,
+                                "sandbox": False,
+                            },
+                        )
+
+                    await pooled_session.register_balance_callback(user.id, _on_live_balance)
+                except DerivAuthError:
+                    await _mark_account_reconnect(acc.id)
                     await websocket.send_json(
                         {
                             "type": "account_snapshot",
@@ -97,6 +128,18 @@ async def ws_positions(
                             "sandbox": False,
                         }
                     )
+                except ValueError:
+                    await websocket.send_json(
+                        {
+                            "type": "account_snapshot",
+                            "login_id": acc.login_id,
+                            "account_type": acc.account_type,
+                            "currency": acc.currency,
+                            "balance": 0.0,
+                            "needs_reconnect": acc.needs_reconnect,
+                            "sandbox": False,
+                        }
+                    )
 
         while True:
             msg = await websocket.receive_json()
@@ -105,6 +148,8 @@ async def ws_positions(
                     {"type": "pong", "ts": datetime.now(timezone.utc).isoformat()}
                 )
     except WebSocketDisconnect:
+        if pooled_session is not None:
+            pooled_session.unregister_balance_callback(user.id)
         ws_manager.disconnect("positions", user.id, websocket)
 
 
@@ -168,6 +213,8 @@ async def ws_proposal(
                 contract_type = str(msg.get("contract_type", "CALL"))
                 duration = int(msg.get("duration", 5))
                 duration_unit = str(msg.get("duration_unit", "t"))
+                barrier = msg.get("barrier")
+                growth_rate = float(msg["growth_rate"]) if msg.get("growth_rate") is not None else None
 
                 token_plain = decrypt_secret(acc.encrypted_oauth_token)
                 if token_plain.startswith("sandbox-"):
@@ -191,6 +238,8 @@ async def ws_proposal(
                             duration=duration,
                             duration_unit=duration_unit,
                             currency=acc.currency,
+                            barrier=str(barrier) if barrier is not None else None,
+                            growth_rate=growth_rate,
                         )
                         await websocket.send_json({"type": "proposal", **prop, "sandbox": False})
                     except ValueError as exc:

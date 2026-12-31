@@ -13,7 +13,7 @@ from app.models.domain import User
 from app.schemas.auth import DerivAccountOut, DerivOAuthLinkIn, UserProfileOut
 from app.services.audit_service import extract_client_ip, record_audit_event
 from app.services.bot_engine import bot_engine
-from app.services.deriv_server_client import fetch_deriv_balance_snapshot
+from app.services.deriv_server_client import DerivAuthError, fetch_deriv_balance_snapshot
 from app.ws.connection_manager import ws_manager
 
 router = APIRouter(prefix="/accounts", tags=["accounts"])
@@ -64,9 +64,17 @@ async def switch_account(
             snap = await fetch_deriv_balance_snapshot(token_plain)
             balance_val = float(snap.get("balance", 0.0))
             needs_re = False
-        except ValueError:
+            if target.needs_reconnect:
+                target.needs_reconnect = False
+                await db.commit()
+        except DerivAuthError:
             balance_val = 0.0
             needs_re = True
+            target.needs_reconnect = True
+            await db.commit()
+        except ValueError:
+            balance_val = 0.0
+            needs_re = target.needs_reconnect
 
     await ws_manager.send_user_event(
         "positions",

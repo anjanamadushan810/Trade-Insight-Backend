@@ -100,6 +100,8 @@ def test_b1_headers_catalog_presets_and_audit_trail():
 
             sw = client.post("/api/v1/accounts/switch", json={"login_id": "CR4408812"}, headers=headers)
             assert sw.status_code == 200
+            sw_back = client.post("/api/v1/accounts/switch", json={"login_id": "VRTC9001245"}, headers=headers)
+            assert sw_back.status_code == 200
 
         async def _verify_schema_and_audit():
             verify_engine = create_async_engine(app_engine.url)
@@ -129,6 +131,9 @@ def test_b1_headers_catalog_presets_and_audit_trail():
 
         asyncio.run(_verify_schema_and_audit())
     finally:
-        for leftover in (Path("test_phase_b1.db"), Path("test_phase0.db")):
+        for leftover in (Path("test_phase_b1.db"),):
             if leftover.exists():
-                leftover.unlink()
+                try:
+                    leftover.unlink()
+                except PermissionError:
+                    pass

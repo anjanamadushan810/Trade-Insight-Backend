@@ -26,7 +26,7 @@ from app.schemas.trading import (
 from app.services.audit_service import extract_client_ip, record_audit_event
 from app.services.bot_engine import bot_engine
 from app.services.bot_names import get_bot_display_name
-from app.services.deriv_server_client import execute_deriv_contract
+from app.services.deriv_server_client import DerivAuthError, execute_deriv_contract
 from app.services.recovery_math import MAX_DERIV_STAKE
 from app.services.risk_guard import validate_instant_trade
 from app.ws.connection_manager import ws_manager
@@ -108,6 +108,26 @@ async def execute_instant_trade(
                 barrier=payload.barrier,
                 growth_rate=payload.growth_rate,
             )
+        except DerivAuthError as exc:
+            acc.needs_reconnect = True
+            await db.commit()
+            await ws_manager.send_user_event(
+                "positions",
+                user.id,
+                {
+                    "type": "account_snapshot",
+                    "login_id": acc.login_id,
+                    "account_type": acc.account_type,
+                    "currency": acc.currency,
+                    "balance": 0.0,
+                    "needs_reconnect": True,
+                    "sandbox": False,
+                },
+            )
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=f"Deriv authorization expired; please reconnect account: {exc}",
+            ) from exc
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
 
@@ -230,6 +250,13 @@ async def execute_batch_trades(
 
     try:
         results = await asyncio.gather(*(_run_leg(leg) for leg in payload.trades))
+    except DerivAuthError as exc:
+        acc.needs_reconnect = True
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=f"Deriv authorization expired; please reconnect account: {exc}",
+        ) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
 
