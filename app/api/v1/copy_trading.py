@@ -1,6 +1,6 @@
 from typing import List
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -8,6 +8,7 @@ from app.core.database import get_db
 from app.core.deps import get_current_user
 from app.models.domain import CopyStrategy, CopySubscription, DerivAccount, User
 from app.schemas.ecosystem import CopyStrategyOut, CopySubscribeIn, CopySubscriptionOut
+from app.services.audit_service import extract_client_ip, record_audit_event
 from app.ws.connection_manager import ws_manager
 
 router = APIRouter(prefix="/copy-trading", tags=["copy-trading"])
@@ -88,6 +89,7 @@ async def list_my_subscriptions(
 @router.post("/subscribe", response_model=CopySubscriptionOut)
 async def subscribe_copy_strategy(
     payload: CopySubscribeIn,
+    request: Request,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> CopySubscriptionOut:
@@ -122,6 +124,21 @@ async def subscribe_copy_strategy(
         net_pnl=0.0,
     )
     db.add(sub)
+    await db.flush()
+    await record_audit_event(
+        db,
+        user_id=user.id,
+        action="copy_trading.subscribe",
+        resource_type="copy_subscription",
+        resource_id=str(sub.id),
+        account_login_id=acc.login_id,
+        ip_address=extract_client_ip(request),
+        detail={
+            "strategy_id": strategy.id,
+            "stake_override": payload.stake_override,
+            "account_type": acc.account_type,
+        },
+    )
     await db.commit()
     await db.refresh(sub)
 
@@ -148,6 +165,7 @@ async def subscribe_copy_strategy(
 @router.post("/subscriptions/{sub_id}/toggle", response_model=CopySubscriptionOut)
 async def toggle_copy_subscription(
     sub_id: int,
+    request: Request,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> CopySubscriptionOut:
@@ -161,7 +179,19 @@ async def toggle_copy_subscription(
     if not sub:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subscription not found")
 
+    if sub.status in ("paused_tp", "paused_sl"):
+        sub.net_pnl = 0.0
     sub.status = "paused" if sub.status == "active" else "active"
+    await record_audit_event(
+        db,
+        user_id=user.id,
+        action="copy_trading.toggle",
+        resource_type="copy_subscription",
+        resource_id=str(sub.id),
+        account_login_id=sub.account_login_id,
+        ip_address=extract_client_ip(request),
+        detail={"status": sub.status},
+    )
     await db.commit()
     await db.refresh(sub)
     strategy = (
@@ -183,6 +213,7 @@ async def toggle_copy_subscription(
 @router.delete("/subscriptions/{sub_id}")
 async def unsubscribe_copy_strategy(
     sub_id: int,
+    request: Request,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
@@ -195,6 +226,15 @@ async def unsubscribe_copy_strategy(
     ).scalar_one_or_none()
     if not sub:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subscription not found")
+    await record_audit_event(
+        db,
+        user_id=user.id,
+        action="copy_trading.unsubscribe",
+        resource_type="copy_subscription",
+        resource_id=str(sub.id),
+        account_login_id=sub.account_login_id,
+        ip_address=extract_client_ip(request),
+    )
     await db.delete(sub)
     await db.commit()
     return {"status": "unsubscribed", "id": sub_id}

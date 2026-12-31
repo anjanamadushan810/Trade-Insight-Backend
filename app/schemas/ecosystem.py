@@ -17,9 +17,9 @@ class CopyStrategyOut(BaseModel):
 
 class CopySubscribeIn(BaseModel):
     strategy_id: int
-    stake_override: float = Field(default=1.0, ge=0.35, le=500.0)
-    take_profit: float = Field(default=15.0, gt=0)
-    stop_loss: float = Field(default=15.0, gt=0)
+    stake_override: float = Field(default=1.0, ge=0.35, le=5000.0)
+    take_profit: float = Field(default=15.0, gt=0, le=100000.0)
+    stop_loss: float = Field(default=15.0, gt=0, le=100000.0)
     confirm_real: bool = False
 
 
@@ -44,6 +44,7 @@ class SignalOut(BaseModel):
     confidence: int
     timeframe: str
     rationale: str
+    source: str = "tick_hub"
     generated_at: str
 
 

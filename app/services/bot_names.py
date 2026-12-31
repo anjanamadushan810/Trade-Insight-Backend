@@ -12,6 +12,7 @@ BOT_DISPLAY_NAMES: dict[str, str] = {
     "strategy-vault": "Strategy Vault",
     "precision-classic": "Precision Classic",
     "signals": "AI Signals",
+    "copy-trading": "Copy Trading",
 }
 
 
