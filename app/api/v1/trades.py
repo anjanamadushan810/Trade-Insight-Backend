@@ -1,9 +1,11 @@
 import asyncio
 import csv
 import io
+from collections import defaultdict
 from datetime import datetime, timezone
+from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -12,13 +14,46 @@ from app.core.database import get_db
 from app.core.deps import get_current_user
 from app.core.security import decrypt_secret
 from app.models.domain import DerivAccount, SiteSetting, TradeLog, User
-from app.schemas.trading import BatchTradeIn, BatchTradeOut, InstantTradeIn, TradeLogOut, TradeSummaryOut
+from app.schemas.trading import (
+    BatchTradeIn,
+    BatchTradeOut,
+    BotStatsBucketOut,
+    BotStatsSummaryOut,
+    InstantTradeIn,
+    TradeLogOut,
+    TradeSummaryOut,
+)
+from app.services.audit_service import extract_client_ip, record_audit_event
 from app.services.bot_engine import bot_engine
+from app.services.bot_names import get_bot_display_name
 from app.services.deriv_server_client import execute_deriv_contract
+from app.services.recovery_math import MAX_DERIV_STAKE
 from app.services.risk_guard import validate_instant_trade
 from app.ws.connection_manager import ws_manager
 
 router = APIRouter(prefix="/trades", tags=["trades"])
+
+
+def _to_trade_out(row: TradeLog) -> TradeLogOut:
+    return TradeLogOut(
+        id=row.id,
+        session_id=row.session_id,
+        bot_slug=row.bot_slug,
+        bot_name=get_bot_display_name(row.bot_slug),
+        account_login_id=row.account_login_id,
+        deriv_contract_id=row.deriv_contract_id,
+        market=row.market,
+        contract_type=row.contract_type,
+        barrier=row.barrier,
+        duration=row.duration,
+        duration_unit=row.duration_unit,
+        buy_price=row.buy_price,
+        payout=row.payout,
+        profit=row.profit,
+        status=row.status,
+        executed_at=row.executed_at,
+        settled_at=row.settled_at,
+    )
 
 
 def _active_account(user: User) -> DerivAccount | None:
@@ -31,10 +66,11 @@ def _active_account(user: User) -> DerivAccount | None:
 @router.post("/execute", response_model=TradeLogOut)
 async def execute_instant_trade(
     payload: InstantTradeIn,
+    request: Request,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> TradeLogOut:
-    """Execute a single instant trade from Digit Pulse, Tick Radar, or manual pads."""
+    """Execute a single instant trade from Digit Pulse, Quick Digit Pad, or manual pads."""
     acc = _active_account(user)
     if not acc:
         raise HTTPException(
@@ -45,7 +81,7 @@ async def execute_instant_trade(
     max_stake_setting = (
         await db.execute(select(SiteSetting).where(SiteSetting.key == "max_stake"))
     ).scalar_one_or_none()
-    max_stake = float(max_stake_setting.value) if max_stake_setting else 500.0
+    max_stake = float(max_stake_setting.value) if max_stake_setting else MAX_DERIV_STAKE
     validate_instant_trade(payload, account_type=acc.account_type, max_stake=max_stake)
 
     token_plain = decrypt_secret(acc.encrypted_oauth_token)
@@ -78,9 +114,14 @@ async def execute_instant_trade(
     trade_row = TradeLog(
         session_id=None,
         user_id=user.id,
+        bot_slug=payload.bot_slug,
+        account_login_id=acc.login_id,
         deriv_contract_id=str(result["contract_id"]),
         market=payload.market,
         contract_type=payload.contract_type,
+        barrier=payload.barrier,
+        duration=payload.duration,
+        duration_unit=payload.duration_unit,
         buy_price=float(result["buy_price"]),
         payout=float(result["payout"]),
         profit=float(result["profit"]),
@@ -88,6 +129,22 @@ async def execute_instant_trade(
         settled_at=datetime.now(timezone.utc),
     )
     db.add(trade_row)
+    await record_audit_event(
+        db,
+        user_id=user.id,
+        action="trade.execute",
+        resource_type="trade_log",
+        resource_id=str(result["contract_id"]),
+        account_login_id=acc.login_id,
+        ip_address=extract_client_ip(request),
+        detail={
+            "bot_slug": payload.bot_slug,
+            "market": payload.market,
+            "contract_type": payload.contract_type,
+            "stake": payload.stake,
+            "account_type": acc.account_type,
+        },
+    )
     await db.commit()
     await db.refresh(trade_row)
 
@@ -110,19 +167,21 @@ async def execute_instant_trade(
         )
 
     won = result["status"] == "won"
+    bot_label = get_bot_display_name(payload.bot_slug) or "Terminal"
     await ws_manager.emit_console_log(
         user.id,
-        f"Instant {'WON' if won else 'LOST'} #{result['contract_id']} ({payload.market} · {payload.contract_type}) · {float(result['profit']):+.2f} {acc.currency}",
+        f"[{bot_label}] {'WON' if won else 'LOST'} #{result['contract_id']} ({payload.market} · {payload.contract_type}) · {float(result['profit']):+.2f} {acc.currency}",
         level="success" if won else "warn",
         category="trades",
     )
 
-    return TradeLogOut.model_validate(trade_row)
+    return _to_trade_out(trade_row)
 
 
 @router.post("/execute-batch", response_model=BatchTradeOut)
 async def execute_batch_trades(
     payload: BatchTradeIn,
+    request: Request,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> BatchTradeOut:
@@ -137,11 +196,13 @@ async def execute_batch_trades(
     max_stake_setting = (
         await db.execute(select(SiteSetting).where(SiteSetting.key == "max_stake"))
     ).scalar_one_or_none()
-    max_stake = float(max_stake_setting.value) if max_stake_setting else 500.0
+    max_stake = float(max_stake_setting.value) if max_stake_setting else MAX_DERIV_STAKE
 
     for leg in payload.trades:
         leg_checked = leg.model_copy(update={"confirm_real": payload.confirm_real or leg.confirm_real})
         validate_instant_trade(leg_checked, account_type=acc.account_type, max_stake=max_stake)
+
+    total_exposure = round(sum(leg.stake for leg in payload.trades), 2)
 
     token_plain = decrypt_secret(acc.encrypted_oauth_token)
     is_sandbox = token_plain.startswith("sandbox-")
@@ -180,12 +241,18 @@ async def execute_batch_trades(
         total_profit = round(total_profit + profit, 2)
         if res["status"] == "won":
             wins += 1
+        row_slug = leg.bot_slug or payload.bot_slug
         row = TradeLog(
             session_id=None,
             user_id=user.id,
+            bot_slug=row_slug,
+            account_login_id=acc.login_id,
             deriv_contract_id=str(res["contract_id"]),
             market=leg.market,
             contract_type=leg.contract_type,
+            barrier=leg.barrier,
+            duration=leg.duration,
+            duration_unit=leg.duration_unit,
             buy_price=float(res["buy_price"]),
             payout=float(res["payout"]),
             profit=profit,
@@ -195,6 +262,21 @@ async def execute_batch_trades(
         db.add(row)
         saved_rows.append(row)
 
+    await record_audit_event(
+        db,
+        user_id=user.id,
+        action="trade.execute_batch",
+        resource_type="trade_batch",
+        resource_id=str(len(saved_rows)),
+        account_login_id=acc.login_id,
+        ip_address=extract_client_ip(request),
+        detail={
+            "bot_slug": payload.bot_slug or (payload.trades[0].bot_slug if payload.trades else None),
+            "legs": len(saved_rows),
+            "total_exposure": total_exposure,
+            "account_type": acc.account_type,
+        },
+    )
     await db.commit()
     for r in saved_rows:
         await db.refresh(r)
@@ -226,23 +308,26 @@ async def execute_batch_trades(
         total=len(saved_rows),
         wins=wins,
         total_profit=total_profit,
-        trades=[TradeLogOut.model_validate(r) for r in saved_rows],
+        trades=[_to_trade_out(r) for r in saved_rows],
     )
 
 
 @router.get("", response_model=TradeSummaryOut)
 async def list_trades(
-    limit: int = 40,
+    limit: int = Query(default=40, ge=1, le=200),
+    bot_slug: Optional[str] = Query(default=None),
+    account_login_id: Optional[str] = Query(default=None),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> TradeSummaryOut:
-    all_rows = (
-        await db.execute(
-            select(TradeLog)
-            .where(TradeLog.user_id == user.id)
-            .order_by(TradeLog.id.desc())
-        )
-    ).scalars().all()
+    stmt = select(TradeLog).where(TradeLog.user_id == user.id)
+    if bot_slug:
+        stmt = stmt.where(TradeLog.bot_slug == bot_slug)
+    if account_login_id:
+        stmt = stmt.where(TradeLog.account_login_id == account_login_id)
+    stmt = stmt.order_by(TradeLog.id.desc())
+
+    all_rows = (await db.execute(stmt)).scalars().all()
 
     total = len(all_rows)
     wins = sum(1 for t in all_rows if t.status == "won")
@@ -250,42 +335,100 @@ async def list_trades(
     net_pnl = round(sum(t.profit for t in all_rows), 2)
     win_rate = round((wins / total) * 100, 1) if total > 0 else 0.0
 
-    limited = all_rows[: min(100, max(1, limit))]
+    limited = all_rows[:limit]
     return TradeSummaryOut(
         total_trades=total,
         wins=wins,
         losses=losses,
         win_rate=win_rate,
         net_pnl=net_pnl,
-        trades=[TradeLogOut.model_validate(t) for t in limited],
+        trades=[_to_trade_out(t) for t in limited],
     )
+
+
+@router.get("/summary-by-bot", response_model=BotStatsSummaryOut)
+async def summarize_trades_by_bot(
+    account_login_id: Optional[str] = Query(default=None),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> BotStatsSummaryOut:
+    """Return persistent per-bot All-Time P/L, Win, Loss & Trade counts for HUD sync."""
+    stmt = select(TradeLog).where(TradeLog.user_id == user.id)
+    if account_login_id:
+        stmt = stmt.where(TradeLog.account_login_id == account_login_id)
+
+    rows = (await db.execute(stmt)).scalars().all()
+    grouped: dict[str, dict] = defaultdict(lambda: {"trades": 0, "wins": 0, "losses": 0, "pnl": 0.0})
+    for r in rows:
+        slug = r.bot_slug or "terminal"
+        bucket = grouped[slug]
+        bucket["trades"] += 1
+        if r.status == "won":
+            bucket["wins"] += 1
+        elif r.status == "lost":
+            bucket["losses"] += 1
+        bucket["pnl"] = round(bucket["pnl"] + float(r.profit), 2)
+
+    buckets = [
+        BotStatsBucketOut(
+            bot_slug=slug,
+            bot_name=get_bot_display_name(slug) or slug.title(),
+            account_login_id=account_login_id,
+            trades_count=stats["trades"],
+            wins_count=stats["wins"],
+            losses_count=stats["losses"],
+            win_rate=round((stats["wins"] / stats["trades"]) * 100, 1) if stats["trades"] > 0 else 0.0,
+            net_pnl=stats["pnl"],
+        )
+        for slug, stats in sorted(grouped.items())
+    ]
+    return BotStatsSummaryOut(account_login_id=account_login_id, buckets=buckets)
 
 
 @router.get("/export")
 async def export_trades_csv(
+    bot_slug: Optional[str] = Query(default=None),
+    account_login_id: Optional[str] = Query(default=None),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> StreamingResponse:
-    rows = (
-        await db.execute(
-            select(TradeLog)
-            .where(TradeLog.user_id == user.id)
-            .order_by(TradeLog.id.desc())
-        )
-    ).scalars().all()
+    stmt = select(TradeLog).where(TradeLog.user_id == user.id)
+    if bot_slug:
+        stmt = stmt.where(TradeLog.bot_slug == bot_slug)
+    if account_login_id:
+        stmt = stmt.where(TradeLog.account_login_id == account_login_id)
+    stmt = stmt.order_by(TradeLog.id.desc())
+
+    rows = (await db.execute(stmt)).scalars().all()
 
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow(
-        ["ID", "Contract ID", "Market", "Contract Type", "Stake", "Payout", "Profit", "Status", "Executed At"]
+        [
+            "ID",
+            "Bot",
+            "Account",
+            "Contract ID",
+            "Market",
+            "Contract Type",
+            "Barrier",
+            "Stake",
+            "Payout",
+            "Profit",
+            "Status",
+            "Executed At",
+        ]
     )
     for r in rows:
         writer.writerow(
             [
                 r.id,
+                get_bot_display_name(r.bot_slug) or r.bot_slug or "Terminal",
+                r.account_login_id or "",
                 r.deriv_contract_id or "",
                 r.market,
                 r.contract_type,
+                r.barrier or "",
                 f"{r.buy_price:.2f}",
                 f"{r.payout:.2f}",
                 f"{r.profit:.2f}",

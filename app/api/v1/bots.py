@@ -1,7 +1,7 @@
 import json
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -9,7 +9,9 @@ from app.core.database import get_db
 from app.core.deps import get_current_user
 from app.models.domain import BotSession, DerivAccount, SiteSetting, User
 from app.schemas.trading import BotSessionOut, BotStartIn
+from app.services.audit_service import extract_client_ip, record_audit_event
 from app.services.bot_engine import bot_engine
+from app.services.recovery_math import MAX_DERIV_STAKE
 from app.services.risk_guard import validate_bot_launch
 
 router = APIRouter(prefix="/bots", tags=["bots"])
@@ -49,6 +51,7 @@ def _get_active_account(user: User) -> Optional[DerivAccount]:
 @router.post("/start", response_model=BotSessionOut)
 async def start_bot(
     payload: BotStartIn,
+    request: Request,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> BotSessionOut:
@@ -62,7 +65,7 @@ async def start_bot(
     max_stake_setting = (
         await db.execute(select(SiteSetting).where(SiteSetting.key == "max_stake"))
     ).scalar_one_or_none()
-    max_stake = float(max_stake_setting.value) if max_stake_setting else 500.0
+    max_stake = float(max_stake_setting.value) if max_stake_setting else MAX_DERIV_STAKE
 
     validate_bot_launch(payload, account_type=acc.account_type, max_stake=max_stake)
 
@@ -71,13 +74,34 @@ async def start_bot(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
+    await record_audit_event(
+        db,
+        user_id=user.id,
+        action="bot.start",
+        resource_type="bot_session",
+        resource_id=str(row.id),
+        account_login_id=acc.login_id,
+        ip_address=extract_client_ip(request),
+        detail={
+            "bot_slug": payload.bot_slug,
+            "market": payload.market,
+            "contract_type": payload.contract_type,
+            "stake": payload.stake,
+            "multiplier": payload.multiplier,
+            "max_steps": payload.max_steps,
+            "account_type": acc.account_type,
+        },
+        commit=True,
+    )
     return _to_session_out(row)
 
 
 @router.post("/{session_id}/stop", response_model=BotSessionOut)
 async def stop_bot(
     session_id: int,
+    request: Request,
     user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ) -> BotSessionOut:
     row = await bot_engine.stop_session(session_id=session_id, user_id=user.id)
     if not row:
@@ -85,6 +109,17 @@ async def stop_bot(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Bot session not found",
         )
+    await record_audit_event(
+        db,
+        user_id=user.id,
+        action="bot.stop",
+        resource_type="bot_session",
+        resource_id=str(row.id),
+        account_login_id=row.account_login_id,
+        ip_address=extract_client_ip(request),
+        detail={"bot_slug": row.bot_slug, "status": row.status, "net_pnl": row.net_pnl},
+        commit=True,
+    )
     return _to_session_out(row)
 
 

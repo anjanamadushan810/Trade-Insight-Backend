@@ -8,9 +8,11 @@ from sqlalchemy import select
 
 from app.core.database import AsyncSessionLocal
 from app.core.security import decrypt_secret
-from app.models.domain import BotSession, DerivAccount, TradeLog, User
+from app.models.domain import BotSession, DerivAccount, SiteSetting, TradeLog, User
 from app.schemas.trading import BotStartIn
+from app.services.bot_names import get_bot_display_name
 from app.services.deriv_server_client import execute_deriv_contract
+from app.services.recovery_math import MAX_DERIV_STAKE
 from app.services.risk_guard import check_session_limits, compute_next_stake
 from app.ws.connection_manager import ws_manager
 
@@ -71,6 +73,9 @@ class BotEngine:
         elif contract_type == "DIGITUNDER":
             win_prob = max(0.10, b / 10.0)
             mult = round(0.95 / win_prob, 2)
+            won = random.random() < win_prob
+        elif contract_type in ("CALL", "PUT") and barrier and barrier[0] in ("+", "-"):
+            win_prob, mult = 0.42, 2.35
             won = random.random() < win_prob
         else:
             win_prob, mult = 0.52, 1.95
@@ -278,6 +283,7 @@ class BotEngine:
     ) -> None:
         current_stake = round(config.stake, 2)
         step = 0
+        cum_loss = 0.0
         consecutive_losses = 0
 
         try:
@@ -288,6 +294,10 @@ class BotEngine:
                 session_row = (
                     await db.execute(select(BotSession).where(BotSession.id == session_id))
                 ).scalar_one()
+                max_stake_setting = (
+                    await db.execute(select(SiteSetting).where(SiteSetting.key == "max_stake"))
+                ).scalar_one_or_none()
+                max_stake_cap = float(max_stake_setting.value) if max_stake_setting else MAX_DERIV_STAKE
 
             if not acc:
                 return
@@ -360,15 +370,21 @@ class BotEngine:
                 won = trade_result["status"] == "won"
                 profit = float(trade_result["profit"])
                 consecutive_losses = 0 if won else consecutive_losses + 1
+                cum_loss = 0.0 if won else round(cum_loss + abs(profit), 2)
 
                 # 3. Persist TradeLog & update BotSession
                 async with AsyncSessionLocal() as db:
                     trade_row = TradeLog(
                         session_id=session_id,
                         user_id=user_id,
+                        bot_slug=config.bot_slug,
+                        account_login_id=acc.login_id,
                         deriv_contract_id=str(trade_result["contract_id"]),
                         market=config.market,
                         contract_type=config.contract_type,
+                        barrier=config.barrier,
+                        duration=config.duration,
+                        duration_unit=config.duration_unit,
                         buy_price=float(trade_result["buy_price"]),
                         payout=float(trade_result["payout"]),
                         profit=profit,
@@ -415,9 +431,16 @@ class BotEngine:
 
                 last_trade_payload = {
                     "id": trade_row.id,
+                    "session_id": session_id,
+                    "bot_slug": trade_row.bot_slug,
+                    "bot_name": get_bot_display_name(trade_row.bot_slug),
+                    "account_login_id": trade_row.account_login_id,
                     "deriv_contract_id": trade_row.deriv_contract_id,
                     "market": trade_row.market,
                     "contract_type": trade_row.contract_type,
+                    "barrier": trade_row.barrier,
+                    "duration": trade_row.duration,
+                    "duration_unit": trade_row.duration_unit,
                     "buy_price": trade_row.buy_price,
                     "payout": trade_row.payout,
                     "profit": trade_row.profit,
@@ -469,6 +492,12 @@ class BotEngine:
                     step=step,
                     multiplier=config.multiplier,
                     max_steps=config.max_steps,
+                    max_stake=max_stake_cap,
+                    cum_loss=cum_loss,
+                    contract_type=config.contract_type,
+                    barrier=config.barrier,
+                    growth_rate=config.growth_rate,
+                    use_cumulative_recovery=True,
                 )
 
                 await self._broadcast_bot_status(

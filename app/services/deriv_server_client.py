@@ -113,8 +113,8 @@ async def execute_deriv_contract(
         else:
             parameters["duration"] = duration
             parameters["duration_unit"] = duration_unit
-        if barrier is not None:
-            parameters["barrier"] = barrier
+            if barrier is not None:
+                parameters["barrier"] = barrier
 
         await ws.send(json.dumps({"buy": 1, "price": amount, "parameters": parameters}))
         buy_resp = json.loads(await ws.recv())
