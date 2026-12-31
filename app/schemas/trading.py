@@ -70,6 +70,8 @@ class InstantTradeIn(BaseModel):
     duration_unit: Literal["t", "s", "m", "h", "d"] = "t"
     barrier: Optional[str] = Field(default=None, max_length=32)
     growth_rate: Optional[float] = Field(default=None, ge=0.01, le=0.05)
+    accu_target_profit: Optional[float] = Field(default=None, gt=0, le=5000.0)
+    accu_target_ticks: Optional[int] = Field(default=None, ge=1, le=100)
     confirm_real: bool = False
 
 

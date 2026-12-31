@@ -30,6 +30,7 @@ from app.services.bot_names import get_bot_display_name
 from app.services.deriv_server_client import DerivAuthError, execute_deriv_contract
 from app.services.recovery_math import MAX_DERIV_STAKE
 from app.services.risk_guard import validate_instant_trade
+from app.services.strategies.accumulator_runner import execute_accumulator_with_target
 from app.ws.connection_manager import ws_manager
 
 router = APIRouter(prefix="/trades", tags=["trades"])
@@ -90,12 +91,24 @@ async def execute_instant_trade(
 
     if is_sandbox:
         await asyncio.sleep(0.35)
-        result = bot_engine.simulate_contract_outcome(
-            contract_type=payload.contract_type,
-            stake=payload.stake,
-            barrier=payload.barrier,
-            growth_rate=payload.growth_rate,
-        )
+        if payload.contract_type == "ACCU":
+            result = await execute_accumulator_with_target(
+                is_sandbox=True,
+                oauth_token=token_plain,
+                symbol=payload.market,
+                stake=payload.stake,
+                currency=acc.currency,
+                growth_rate=payload.growth_rate or 0.03,
+                target_profit=payload.accu_target_profit,
+                target_ticks=payload.accu_target_ticks or 4,
+            )
+        else:
+            result = bot_engine.simulate_contract_outcome(
+                contract_type=payload.contract_type,
+                stake=payload.stake,
+                barrier=payload.barrier,
+                growth_rate=payload.growth_rate,
+            )
     else:
         try:
             result = await execute_deriv_contract(
@@ -108,6 +121,8 @@ async def execute_instant_trade(
                 currency=acc.currency,
                 barrier=payload.barrier,
                 growth_rate=payload.growth_rate,
+                accu_target_profit=payload.accu_target_profit,
+                accu_target_ticks=payload.accu_target_ticks,
             )
         except DerivAuthError as exc:
             acc.needs_reconnect = True
