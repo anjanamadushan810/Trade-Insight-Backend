@@ -243,7 +243,7 @@ class PooledDerivSession:
         return {
             "contract_id": contract_id,
             "buy_price": buy_price,
-            "payout": payout if profit > 0 else 0.0,
+            "payout": payout if profit >= 0 else 0.0,
             "profit": round(profit, 2),
             "status": "won" if profit >= 0 else "lost",
         }

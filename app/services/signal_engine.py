@@ -237,5 +237,39 @@ class SignalEngine:
             )
         return len(signals[:3])
 
+    async def broadcast_signals_global(
+        self,
+        *,
+        market: Optional[str] = None,
+        window: int = 100,
+        min_confidence: int = 80,
+        fallback_user_id: Optional[int] = None,
+    ) -> tuple[int, int]:
+        """Broadcast top signals matching filters to all connected WS console users."""
+        signals = [
+            s
+            for s in self.generate_live_signals(symbol=market, window=window)
+            if s.confidence >= min_confidence
+        ][:3]
+        if not signals:
+            return 0, 0
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        recipients = 0
+        for sig in signals:
+            bar_txt = f" ({sig.barrier})" if sig.barrier is not None else ""
+            payload = {
+                "type": "console_log",
+                "timestamp": now_iso,
+                "level": "info",
+                "category": "signals",
+                "message": f"[AI Signal {sig.confidence}%] {sig.market} · {sig.contract_type}{bar_txt} — {sig.rationale}",
+            }
+            sent_to = await ws_manager.broadcast_channel_event("console", payload)
+            recipients = max(recipients, sent_to)
+            if sent_to == 0 and fallback_user_id is not None:
+                await ws_manager.send_user_event("console", fallback_user_id, payload)
+        return len(signals), recipients
+
 
 signal_engine = SignalEngine()

@@ -19,7 +19,7 @@ from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.deps import require_admin_user
 from app.core.rate_limiter import enforce_ip_rate_limit
-from app.core.security import encrypt_secret, verify_password
+from app.core.security import decrypt_secret, encrypt_secret, verify_password
 from app.core.seed import REMOVED_BOT_SLUGS
 from app.models.domain import (
     AuditLog,
@@ -78,6 +78,13 @@ from app.schemas.auth import AuthSessionOut
 from app.services.audit_service import extract_client_ip, record_audit_event
 from app.services.bot_engine import bot_engine
 from app.services.bot_names import get_bot_display_name
+from app.services.governance_guards import (
+    compute_user_activity_stats,
+    is_account_reconnect_required,
+)
+from app.services.risk_guard import ALLOWED_MARKETS
+from app.services.signal_engine import signal_engine
+from app.ws.connection_manager import ws_manager
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 settings = get_settings()
@@ -143,6 +150,16 @@ async def admin_password_login(
         )
 
     if not user.is_active:
+        await record_audit_event(
+            db,
+            user_id=user.id,
+            action="admin_login_denied_suspended",
+            resource_type="auth",
+            resource_id=str(user.id),
+            ip_address=extract_client_ip(request),
+            detail={"email": clean_email},
+            commit=True,
+        )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Admin account is suspended",
@@ -503,12 +520,25 @@ async def update_admin_deriv_app(
         for other in others:
             other.is_default = other.app_key == app_key
 
+    effective_default = body.is_default if body.is_default is not None else row.is_default
+    if body.is_active is False and effective_default:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot disable the default Deriv OAuth app; assign another default first.",
+        )
+
     if body.name is not None:
         row.name = body.name.strip()
     if body.app_id is not None:
         row.app_id = body.app_id.strip()
     if body.client_id is not None:
-        row.client_id = body.client_id.strip()
+        clean_cid = body.client_id.strip()
+        if not clean_cid:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="client_id cannot be empty.",
+            )
+        row.client_id = clean_cid
     if body.client_secret is not None and body.client_secret.strip():
         row.encrypted_client_secret = encrypt_secret(body.client_secret.strip())
     if body.redirect_uri is not None:
@@ -537,6 +567,39 @@ async def update_admin_deriv_app(
     await db.commit()
     await db.refresh(row)
     return _to_deriv_app_out(row)
+
+
+@router.delete("/deriv-apps/{app_key}")
+async def delete_admin_deriv_app(
+    app_key: str,
+    request: Request,
+    admin: User = Depends(require_admin_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Delete a non-default registered Deriv OAuth app."""
+    row = (
+        await db.execute(select(DerivApp).where(DerivApp.app_key == app_key))
+    ).scalar_one_or_none()
+    if not row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Deriv app not found")
+    if row.is_default:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot delete the default Deriv OAuth app.",
+        )
+
+    await record_audit_event(
+        db,
+        user_id=admin.id,
+        action="admin_delete_deriv_app",
+        resource_type="deriv_app",
+        resource_id=row.app_key,
+        ip_address=extract_client_ip(request),
+        detail={"app_id": row.app_id},
+    )
+    await db.delete(row)
+    await db.commit()
+    return {"status": "deleted", "app_key": app_key}
 
 
 # ---------------------------------------------------------------------------
@@ -1047,10 +1110,38 @@ async def admin_toggle_copy_subscription(
     if not sub:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subscription not found")
 
+    strat = (
+        await db.execute(select(CopyStrategy).where(CopyStrategy.id == sub.strategy_id))
+    ).scalar_one_or_none()
+    owner = (
+        await db.execute(
+            select(User).options(selectinload(User.accounts)).where(User.id == sub.user_id)
+        )
+    ).scalar_one_or_none()
+
     prev_status = sub.status
-    if sub.status in ("paused_tp", "paused_sl"):
-        sub.net_pnl = 0.0
-    sub.status = "paused" if sub.status == "active" else "active"
+    target_status = "paused" if sub.status == "active" else "active"
+    if target_status == "active":
+        if not strat or not strat.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot activate subscription for a disabled copy strategy",
+            )
+        if not owner or not owner.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot activate copy subscription for a suspended user",
+            )
+        linked_acc = next((a for a in owner.accounts if a.login_id == sub.account_login_id), None)
+        if not linked_acc or is_account_reconnect_required(linked_acc):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Linked Deriv account requires OAuth reconnect before activating copy trading",
+            )
+        if sub.status in ("paused_tp", "paused_sl"):
+            sub.net_pnl = 0.0
+
+    sub.status = target_status
 
     reason = body.reason.strip() if body and body.reason and body.reason.strip() else "admin_override"
     await record_audit_event(
@@ -1111,7 +1202,7 @@ def _to_admin_account_out(acc: DerivAccount) -> AdminDerivAccountOut:
         account_type=acc.account_type,
         currency=acc.currency,
         is_active=acc.is_active,
-        needs_reconnect=acc.needs_reconnect,
+        needs_reconnect=is_account_reconnect_required(acc),
         token_expires_at=acc.token_expires_at,
         sandbox_balance=acc.sandbox_balance,
         updated_at=acc.updated_at,
@@ -1223,38 +1314,9 @@ async def list_admin_users(
     total = len(filtered)
     page_users = filtered[offset : offset + limit]
     page_ids = {u.id for u in page_users}
-
-    running_counts: dict[int, int] = defaultdict(int)
-    trade_counts: dict[int, int] = defaultdict(int)
-    net_pnls: dict[int, float] = defaultdict(float)
-    sub_counts: dict[int, int] = defaultdict(int)
-
-    if page_ids:
-        for s in (
-            await db.execute(
-                select(BotSession).where(
-                    BotSession.user_id.in_(page_ids),
-                    BotSession.status.in_(["running", "paused"]),
-                )
-            )
-        ).scalars().all():
-            running_counts[s.user_id] += 1
-
-        for t in (
-            await db.execute(select(TradeLog).where(TradeLog.user_id.in_(page_ids)))
-        ).scalars().all():
-            trade_counts[t.user_id] += 1
-            net_pnls[t.user_id] += float(t.profit)
-
-        for sub in (
-            await db.execute(
-                select(CopySubscription).where(
-                    CopySubscription.user_id.in_(page_ids),
-                    CopySubscription.status == "active",
-                )
-            )
-        ).scalars().all():
-            sub_counts[sub.user_id] += 1
+    running_counts, trade_counts, net_pnls, sub_counts = await compute_user_activity_stats(
+        db, page_ids
+    )
 
     items = [
         _to_admin_user_summary(
@@ -1317,16 +1379,16 @@ async def get_admin_user_360(
         )
     ).scalars().all()
 
-    running_count = sum(1 for s in sessions if s.status in {"running", "paused"})
-    active_sub_count = sum(1 for sub in subs if sub.status == "active")
-    net_pnl = sum(float(t.profit) for t in trades)
+    running_counts, trade_counts, net_pnls, sub_counts = await compute_user_activity_stats(
+        db, {user.id}
+    )
 
     summary = _to_admin_user_summary(
         user,
-        running_sessions_count=running_count,
-        trades_count=len(trades),
-        net_pnl=net_pnl,
-        active_subscriptions_count=active_sub_count,
+        running_sessions_count=running_counts[user.id],
+        trades_count=trade_counts[user.id],
+        net_pnl=net_pnls[user.id],
+        active_subscriptions_count=sub_counts[user.id],
     )
     subs_out = [
         AdminCopySubscriptionOut(
@@ -1382,6 +1444,44 @@ async def patch_admin_user_status(
 
     prev_active = user.is_active
     user.is_active = body.is_active
+    stopped_bots = 0
+    paused_subs = 0
+
+    if not body.is_active:
+        for sid in list(bot_engine.get_active_session_ids(user.id)):
+            stopped_row = await bot_engine.stop_session(
+                session_id=sid,
+                user_id=user.id,
+                reason="stopped_user_suspended",
+                admin_override=True,
+            )
+            if stopped_row:
+                stopped_bots += 1
+
+        now = datetime.now(timezone.utc)
+        for orphan in (
+            await db.execute(
+                select(BotSession).where(
+                    BotSession.user_id == user.id,
+                    BotSession.status.in_(("running", "analyzing", "open_trade", "paused")),
+                )
+            )
+        ).scalars().all():
+            orphan.status = "stopped_user_suspended"
+            orphan.ended_at = now
+            stopped_bots += 1
+
+        for active_sub in (
+            await db.execute(
+                select(CopySubscription).where(
+                    CopySubscription.user_id == user.id,
+                    CopySubscription.status == "active",
+                )
+            )
+        ).scalars().all():
+            active_sub.status = "paused"
+            paused_subs += 1
+
     await record_audit_event(
         db,
         user_id=admin.id,
@@ -1393,12 +1493,26 @@ async def patch_admin_user_status(
             "target_user_id": user.id,
             "previous_is_active": prev_active,
             "is_active": user.is_active,
+            "stopped_bots": stopped_bots,
+            "paused_subscriptions": paused_subs,
             "reason": body.reason.strip(),
         },
     )
     await db.commit()
     await db.refresh(user)
-    return _to_admin_user_summary(user)
+    if not body.is_active:
+        await ws_manager.disconnect_user(user.id)
+
+    running_counts, trade_counts, net_pnls, sub_counts = await compute_user_activity_stats(
+        db, {user.id}
+    )
+    return _to_admin_user_summary(
+        user,
+        running_sessions_count=running_counts[user.id],
+        trades_count=trade_counts[user.id],
+        net_pnl=net_pnls[user.id],
+        active_subscriptions_count=sub_counts[user.id],
+    )
 
 
 @router.patch("/users/{user_id}/role", response_model=AdminUserSummaryOut)
@@ -1442,7 +1556,16 @@ async def patch_admin_user_role(
     )
     await db.commit()
     await db.refresh(user)
-    return _to_admin_user_summary(user)
+    running_counts, trade_counts, net_pnls, sub_counts = await compute_user_activity_stats(
+        db, {user.id}
+    )
+    return _to_admin_user_summary(
+        user,
+        running_sessions_count=running_counts[user.id],
+        trades_count=trade_counts[user.id],
+        net_pnl=net_pnls[user.id],
+        active_subscriptions_count=sub_counts[user.id],
+    )
 
 
 @router.post("/accounts/{login_id}/force-reconnect", response_model=AdminDerivAccountOut)
@@ -1453,7 +1576,7 @@ async def admin_force_account_reconnect(
     admin: User = Depends(require_admin_user),
     db: AsyncSession = Depends(get_db),
 ) -> AdminDerivAccountOut:
-    """Flag a linked Deriv account as needs_reconnect so the owner must re-authorize OAuth."""
+    """Flag a linked Deriv account as needs_reconnect, revoke non-sandbox tokens, and push WS alert."""
     acc = (
         await db.execute(select(DerivAccount).where(DerivAccount.login_id == login_id.strip()))
     ).scalar_one_or_none()
@@ -1461,6 +1584,12 @@ async def admin_force_account_reconnect(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Deriv account not found")
 
     acc.needs_reconnect = True
+    plain_tok = decrypt_secret(acc.encrypted_oauth_token) if acc.encrypted_oauth_token else ""
+    is_sandbox = plain_tok.startswith("sandbox-")
+    if not is_sandbox:
+        acc.encrypted_oauth_token = ""
+        acc.token_expires_at = None
+
     reason = body.reason.strip() if body and body.reason and body.reason.strip() else "admin_forced_reconnect"
     await record_audit_event(
         db,
@@ -1470,10 +1599,29 @@ async def admin_force_account_reconnect(
         resource_id=acc.login_id,
         account_login_id=acc.login_id,
         ip_address=extract_client_ip(request),
-        detail={"target_user_id": acc.user_id, "reason": reason},
+        detail={"target_user_id": acc.user_id, "reason": reason, "token_revoked": not is_sandbox},
     )
     await db.commit()
     await db.refresh(acc)
+    await ws_manager.send_user_event(
+        "positions",
+        acc.user_id,
+        {
+            "type": "account_snapshot",
+            "login_id": acc.login_id,
+            "account_type": acc.account_type,
+            "currency": acc.currency,
+            "balance": acc.sandbox_balance if is_sandbox and acc.sandbox_balance is not None else 0.0,
+            "needs_reconnect": True,
+            "sandbox": is_sandbox,
+        },
+    )
+    await ws_manager.emit_console_log(
+        acc.user_id,
+        f"Deriv OAuth reconnect required for {acc.login_id} (Admin notice: {reason}).",
+        level="warn",
+        category="system",
+    )
     return _to_admin_account_out(acc)
 
 
@@ -1829,7 +1977,7 @@ def _match_audit_category(row: AuditLog, category: str) -> bool:
     if category == "admin":
         return act.startswith("admin_")
     if category == "auth":
-        return act.startswith("auth.") or "login" in act or res == "auth"
+        return act.startswith("auth.") or act.startswith("oauth.") or "login" in act or res == "auth"
     if category == "bot":
         return act.startswith("bot.") or "bot" in res
     if category == "trade":
@@ -1987,3 +2135,37 @@ async def export_admin_audit_logs(
         media_type="text/csv",
         headers={"Content-Disposition": "attachment; filename=trade_insight_audit_logs.csv"},
     )
+
+
+@router.post("/signals/broadcast")
+async def admin_broadcast_live_signals(
+    request: Request,
+    market: Optional[str] = Query(default=None),
+    window: int = Query(default=100, ge=15, le=1000),
+    min_confidence: int = Query(default=80, ge=50, le=99),
+    admin: User = Depends(require_admin_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Admin-only global AI Signal broadcast to all connected WS consoles."""
+    if market is not None and market not in ALLOWED_MARKETS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported market '{market}'.",
+        )
+    sent, recipients = await signal_engine.broadcast_signals_global(
+        market=market,
+        window=window,
+        min_confidence=min_confidence,
+        fallback_user_id=admin.id,
+    )
+    await record_audit_event(
+        db,
+        user_id=admin.id,
+        action="admin_broadcast_signals",
+        resource_type="signals",
+        resource_id=market or "ALL",
+        ip_address=extract_client_ip(request),
+        detail={"market": market or "ALL", "window": window, "min_confidence": min_confidence, "sent": sent, "recipients": recipients},
+        commit=True,
+    )
+    return {"broadcasted": sent, "recipients": recipients}

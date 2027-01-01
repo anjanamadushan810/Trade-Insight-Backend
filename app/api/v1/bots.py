@@ -12,7 +12,11 @@ from app.models.domain import BotSession, DerivAccount, SiteSetting, User
 from app.schemas.trading import BotSessionOut, BotStartIn
 from app.services.audit_service import extract_client_ip, record_audit_event
 from app.services.bot_engine import bot_engine
-from app.services.recovery_math import MAX_DERIV_STAKE
+from app.services.governance_guards import (
+    ensure_account_connected,
+    ensure_bot_enabled,
+    ensure_platform_open_and_get_max_stake,
+)
 from app.services.risk_guard import validate_bot_launch
 
 router = APIRouter(prefix="/bots", tags=["bots"])
@@ -73,17 +77,9 @@ async def start_bot(
     user: User = Depends(enforce_user_rate_limit("bot_start", 25, 60)),
     db: AsyncSession = Depends(get_db),
 ) -> BotSessionOut:
-    acc = _get_active_account(user)
-    if not acc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No linked Deriv account found.",
-        )
-
-    max_stake_setting = (
-        await db.execute(select(SiteSetting).where(SiteSetting.key == "max_stake"))
-    ).scalar_one_or_none()
-    max_stake = float(max_stake_setting.value) if max_stake_setting else MAX_DERIV_STAKE
+    max_stake = await ensure_platform_open_and_get_max_stake(db)
+    await ensure_bot_enabled(db, payload.bot_slug)
+    acc = ensure_account_connected(_get_active_account(user))
 
     validate_bot_launch(payload, account_type=acc.account_type, max_stake=max_stake)
 
@@ -159,7 +155,19 @@ async def pause_bot(
 async def resume_bot(
     session_id: int,
     user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ) -> BotSessionOut:
+    await ensure_platform_open_and_get_max_stake(db)
+    sess_row = (
+        await db.execute(
+            select(BotSession).where(BotSession.id == session_id, BotSession.user_id == user.id)
+        )
+    ).scalar_one_or_none()
+    if sess_row:
+        await ensure_bot_enabled(db, sess_row.bot_slug)
+        acc = next((a for a in user.accounts if a.login_id == sess_row.account_login_id), None)
+        ensure_account_connected(acc)
+
     row = await bot_engine.resume_session(session_id=session_id, user_id=user.id)
     if not row:
         raise HTTPException(

@@ -54,11 +54,17 @@ async def switch_account(
         await db.execute(select(User).options(selectinload(User.accounts)).where(User.id == user.id))
     ).scalar_one()
 
-    token_plain = decrypt_secret(target.encrypted_oauth_token)
+    token_plain = decrypt_secret(target.encrypted_oauth_token) if target.encrypted_oauth_token else ""
     is_sandbox = token_plain.startswith("sandbox-")
     if is_sandbox:
         balance_val = await bot_engine.get_sandbox_balance_db(db, target)
         needs_re = target.needs_reconnect
+    elif not token_plain:
+        balance_val = 0.0
+        needs_re = True
+        if not target.needs_reconnect:
+            target.needs_reconnect = True
+            await db.commit()
     else:
         try:
             snap = await fetch_deriv_balance_snapshot(token_plain)

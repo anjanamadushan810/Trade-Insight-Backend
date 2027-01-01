@@ -69,7 +69,7 @@ async def ws_positions(
     try:
         acc = _active_account(user)
         if acc:
-            token_plain = decrypt_secret(acc.encrypted_oauth_token)
+            token_plain = decrypt_secret(acc.encrypted_oauth_token) if acc.encrypted_oauth_token else ""
             if token_plain.startswith("sandbox-"):
                 async with AsyncSessionLocal() as db:
                     acc_db = (
@@ -89,6 +89,19 @@ async def ws_positions(
                         "balance": balance_val,
                         "needs_reconnect": acc.needs_reconnect,
                         "sandbox": True,
+                    }
+                )
+            elif not token_plain:
+                await _mark_account_reconnect(acc.id)
+                await websocket.send_json(
+                    {
+                        "type": "account_snapshot",
+                        "login_id": acc.login_id,
+                        "account_type": acc.account_type,
+                        "currency": acc.currency,
+                        "balance": 0.0,
+                        "needs_reconnect": True,
+                        "sandbox": False,
                     }
                 )
             else:
@@ -156,6 +169,8 @@ async def ws_positions(
                     {"type": "pong", "ts": datetime.now(timezone.utc).isoformat()}
                 )
     except WebSocketDisconnect:
+        pass
+    finally:
         if pooled_session is not None:
             pooled_session.unregister_balance_callback(user.id)
         ws_manager.disconnect("positions", user.id, websocket)
@@ -187,6 +202,8 @@ async def ws_console(
                     {"type": "pong", "ts": datetime.now(timezone.utc).isoformat()}
                 )
     except WebSocketDisconnect:
+        pass
+    finally:
         ws_manager.disconnect("console", user.id, websocket)
 
 
@@ -211,7 +228,19 @@ async def ws_proposal(
                 continue
 
             if msg.get("type") == "quote":
-                acc = _active_account(user)
+                async with AsyncSessionLocal() as db:
+                    fresh_user = (
+                        await db.execute(
+                            select(User)
+                            .options(selectinload(User.accounts))
+                            .where(User.id == user.id)
+                        )
+                    ).scalar_one_or_none()
+                if not fresh_user or not fresh_user.is_active:
+                    await websocket.close(code=4401, reason="User inactive")
+                    break
+
+                acc = _active_account(fresh_user)
                 if not acc:
                     await websocket.send_json({"type": "error", "message": "No active Deriv account"})
                     continue
@@ -224,7 +253,7 @@ async def ws_proposal(
                 barrier = msg.get("barrier")
                 growth_rate = float(msg["growth_rate"]) if msg.get("growth_rate") is not None else None
 
-                token_plain = decrypt_secret(acc.encrypted_oauth_token)
+                token_plain = decrypt_secret(acc.encrypted_oauth_token) if acc.encrypted_oauth_token else ""
                 if token_plain.startswith("sandbox-"):
                     await websocket.send_json(
                         {
@@ -235,6 +264,10 @@ async def ws_proposal(
                             "payout": round(amount * 1.95, 2),
                             "sandbox": True,
                         }
+                    )
+                elif not token_plain or acc.needs_reconnect:
+                    await websocket.send_json(
+                        {"type": "error", "message": "Deriv OAuth reconnect required"}
                     )
                 else:
                     try:
@@ -253,6 +286,8 @@ async def ws_proposal(
                     except ValueError as exc:
                         await websocket.send_json({"type": "error", "message": str(exc)})
     except WebSocketDisconnect:
+        pass
+    finally:
         ws_manager.disconnect("proposal", user.id, websocket)
 
 
@@ -307,4 +342,6 @@ async def ws_bots(
                     {"type": "pong", "ts": datetime.now(timezone.utc).isoformat()}
                 )
     except WebSocketDisconnect:
+        pass
+    finally:
         ws_manager.disconnect("bots", user.id, websocket)

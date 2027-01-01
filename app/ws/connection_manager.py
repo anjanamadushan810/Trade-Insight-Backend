@@ -39,6 +39,23 @@ class UserConnectionManager:
                 return
         await self.deliver_local(channel, user_id, payload)
 
+    async def broadcast_channel_event(self, channel: str, payload: Dict[str, Any]) -> int:
+        user_ids = list(self._channels.get(channel, {}).keys())
+        for uid in user_ids:
+            await self.send_user_event(channel, uid, payload)
+        return len(user_ids)
+
+    async def disconnect_user(self, user_id: int, code: int = 4401) -> None:
+        """Close all open WebSocket connections belonging to a suspended/locked user."""
+        for channel in list(self._channels.keys()):
+            conns = list(self._channels[channel].get(user_id, set()))
+            for ws in conns:
+                try:
+                    await ws.close(code=code, reason="Account suspended")
+                except Exception:
+                    pass
+                self.disconnect(channel, user_id, ws)
+
     async def emit_console_log(
         self,
         user_id: int,

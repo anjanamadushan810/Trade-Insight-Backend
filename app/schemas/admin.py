@@ -71,7 +71,7 @@ class AdminDerivAppCreateIn(BaseModel):
     app_key: str = Field(..., min_length=2, max_length=64, pattern=r"^[a-z0-9-_]+$")
     name: str = Field(..., min_length=2, max_length=120)
     app_id: str = Field(..., min_length=1, max_length=32)
-    client_id: str = Field(default="", max_length=128)
+    client_id: str = Field(..., min_length=1, max_length=128)
     client_secret: Optional[str] = Field(default=None, max_length=256)
     redirect_uri: str = Field(..., min_length=4, max_length=512)
     scopes: str = Field(default="trade account_manage", min_length=2, max_length=255)

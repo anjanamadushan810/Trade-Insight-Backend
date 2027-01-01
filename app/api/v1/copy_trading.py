@@ -9,6 +9,10 @@ from app.core.deps import get_current_user
 from app.models.domain import CopyStrategy, CopySubscription, DerivAccount, User
 from app.schemas.ecosystem import CopyStrategyOut, CopySubscribeIn, CopySubscriptionOut
 from app.services.audit_service import extract_client_ip, record_audit_event
+from app.services.governance_guards import (
+    ensure_account_connected,
+    ensure_platform_open_and_get_max_stake,
+)
 from app.ws.connection_manager import ws_manager
 
 router = APIRouter(prefix="/copy-trading", tags=["copy-trading"])
@@ -93,9 +97,13 @@ async def subscribe_copy_strategy(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> CopySubscriptionOut:
-    acc = _active_account(user)
-    if not acc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No linked Deriv account")
+    max_stake = await ensure_platform_open_and_get_max_stake(db)
+    acc = ensure_account_connected(_active_account(user))
+    if payload.stake_override > max_stake:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Stake override exceeds platform max_stake (${max_stake:.2f})",
+        )
     if acc.account_type == "real" and not payload.confirm_real:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -179,9 +187,22 @@ async def toggle_copy_subscription(
     if not sub:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subscription not found")
 
-    if sub.status in ("paused_tp", "paused_sl"):
-        sub.net_pnl = 0.0
-    sub.status = "paused" if sub.status == "active" else "active"
+    next_status = "paused" if sub.status == "active" else "active"
+    if next_status == "active":
+        await ensure_platform_open_and_get_max_stake(db)
+        strat = (
+            await db.execute(select(CopyStrategy).where(CopyStrategy.id == sub.strategy_id))
+        ).scalar_one_or_none()
+        if not strat or not strat.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Copy strategy is currently disabled",
+            )
+        linked_acc = next((a for a in user.accounts if a.login_id == sub.account_login_id), None)
+        ensure_account_connected(linked_acc)
+        if sub.status in ("paused_tp", "paused_sl"):
+            sub.net_pnl = 0.0
+    sub.status = next_status
     await record_audit_event(
         db,
         user_id=user.id,

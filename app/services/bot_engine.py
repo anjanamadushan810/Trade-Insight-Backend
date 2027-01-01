@@ -985,6 +985,8 @@ class BotEngine:
                     growth_rate=config.growth_rate,
                     use_cumulative_recovery=True,
                 )
+                if not won and config.strategy == "martingale" and step == 0:
+                    cum_loss = 0.0
 
                 rt = self._sessions.get(session_id)
                 if rt:
@@ -1007,10 +1009,11 @@ class BotEngine:
                         )
                         await db.commit()
 
+                next_phase = "running" if (rt is None or rt.pause_event.is_set()) else "paused"
                 await self._broadcast_bot_status(
                     user_id=user_id,
                     session_row=session_row,
-                    phase="running",
+                    phase=next_phase,
                     current_stake=current_stake,
                     step=step,
                     cum_loss=cum_loss,

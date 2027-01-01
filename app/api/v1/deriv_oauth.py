@@ -15,7 +15,7 @@ from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.deps import get_current_user
 from app.core.rate_limiter import enforce_ip_rate_limit
-from app.core.security import create_jwt_token, encrypt_secret, hash_fingerprint
+from app.core.security import create_jwt_token, decrypt_secret, encrypt_secret, hash_fingerprint
 from app.models.domain import DerivAccount, DerivApp, User
 from app.schemas.auth import (
     AuthSessionOut,
@@ -216,14 +216,40 @@ async def exchange_deriv_oauth(
     db: AsyncSession = Depends(get_db),
 ) -> AuthSessionOut:
     """Exchange Deriv PKCE auth code on backend, encrypt Deriv token, and issue Trade Insight JWT."""
-    if not settings.DERIV_OAUTH_CLIENT_ID:
+    default_app = (
+        await db.execute(
+            select(DerivApp).where(DerivApp.is_default.is_(True), DerivApp.is_active.is_(True))
+        )
+    ).scalar_one_or_none()
+    effective_client_id = (
+        default_app.client_id.strip()
+        if default_app and default_app.client_id.strip()
+        else settings.DERIV_OAUTH_CLIENT_ID
+    )
+    effective_client_secret = (
+        decrypt_secret(default_app.encrypted_client_secret)
+        if default_app and default_app.encrypted_client_secret
+        else settings.DERIV_OAUTH_CLIENT_SECRET
+    )
+    effective_app_id = (
+        default_app.app_id.strip()
+        if default_app and default_app.app_id.strip()
+        else settings.DERIV_APP_ID
+    )
+    default_redirect = (
+        default_app.redirect_uri.strip()
+        if default_app and default_app.redirect_uri.strip()
+        else settings.DERIV_OAUTH_REDIRECT_URI
+    )
+
+    if not effective_client_id:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Deriv OAuth client_id is not configured on backend yet.",
         )
 
-    redirect_uri = body.redirect_uri or settings.DERIV_OAUTH_REDIRECT_URI
-    allowed_uris = {settings.DERIV_OAUTH_REDIRECT_URI}
+    redirect_uri = body.redirect_uri or default_redirect
+    allowed_uris = {settings.DERIV_OAUTH_REDIRECT_URI, default_redirect}
     db_uris = (
         await db.execute(select(DerivApp.redirect_uri).where(DerivApp.is_active.is_(True)))
     ).scalars().all()
@@ -240,8 +266,8 @@ async def exchange_deriv_oauth(
         code=body.code,
         code_verifier=body.code_verifier,
         redirect_uri=redirect_uri,
-        client_id=settings.DERIV_OAUTH_CLIENT_ID,
-        client_secret=settings.DERIV_OAUTH_CLIENT_SECRET,
+        client_id=effective_client_id,
+        client_secret=effective_client_secret,
     )
 
     deriv_access_token = token_data.get("access_token")
@@ -255,7 +281,7 @@ async def exchange_deriv_oauth(
     expires_at = datetime.now(timezone.utc) + timedelta(seconds=expires_in)
 
     try:
-        auth_info = await authorize_deriv_token(deriv_access_token, app_id=settings.DERIV_APP_ID)
+        auth_info = await authorize_deriv_token(deriv_access_token, app_id=effective_app_id)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
 
@@ -268,6 +294,12 @@ async def exchange_deriv_oauth(
             select(User).options(selectinload(User.accounts)).where(User.deriv_user_id == deriv_uid)
         )
     ).scalar_one_or_none()
+
+    if user and not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Account is suspended",
+        )
 
     if not user:
         user = User(deriv_user_id=deriv_uid, email=email, display_name=fullname)
@@ -377,7 +409,7 @@ async def create_dev_sandbox_session(
     Development-only sandbox session so UI, account switching, and Tier-B WebSockets
     can be tested end-to-end before a real Deriv App ID / OAuth Client ID is configured.
     """
-    if settings.ENVIRONMENT != "development":
+    if settings.ENVIRONMENT.strip().lower() != "development":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Sandbox demo session is disabled outside development",
@@ -389,6 +421,12 @@ async def create_dev_sandbox_session(
             select(User).options(selectinload(User.accounts)).where(User.deriv_user_id == sandbox_uid)
         )
     ).scalar_one_or_none()
+
+    if user and not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Sandbox account is suspended",
+        )
 
     expires_at = datetime.now(timezone.utc) + timedelta(hours=1)
     if not user:

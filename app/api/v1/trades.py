@@ -28,7 +28,11 @@ from app.services.audit_service import extract_client_ip, record_audit_event
 from app.services.bot_engine import bot_engine
 from app.services.bot_names import get_bot_display_name
 from app.services.deriv_server_client import DerivAuthError, execute_deriv_contract
-from app.services.recovery_math import MAX_DERIV_STAKE
+from app.services.governance_guards import (
+    ensure_account_connected,
+    ensure_bot_enabled,
+    ensure_platform_open_and_get_max_stake,
+)
 from app.services.risk_guard import validate_instant_trade
 from app.services.strategies.accumulator_runner import execute_accumulator_with_target
 from app.ws.connection_manager import ws_manager
@@ -73,17 +77,9 @@ async def execute_instant_trade(
     db: AsyncSession = Depends(get_db),
 ) -> TradeLogOut:
     """Execute a single instant trade from Digit Pulse, Quick Digit Pad, or manual pads."""
-    acc = _active_account(user)
-    if not acc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No linked Deriv account found.",
-        )
-
-    max_stake_setting = (
-        await db.execute(select(SiteSetting).where(SiteSetting.key == "max_stake"))
-    ).scalar_one_or_none()
-    max_stake = float(max_stake_setting.value) if max_stake_setting else MAX_DERIV_STAKE
+    max_stake = await ensure_platform_open_and_get_max_stake(db)
+    await ensure_bot_enabled(db, payload.bot_slug)
+    acc = ensure_account_connected(_active_account(user))
     validate_instant_trade(payload, account_type=acc.account_type, max_stake=max_stake)
 
     token_plain = decrypt_secret(acc.encrypted_oauth_token)
@@ -223,23 +219,21 @@ async def execute_batch_trades(
     db: AsyncSession = Depends(get_db),
 ) -> BatchTradeOut:
     """Simultaneous multi-market / dual-leg execution for Multi-Strike, Matrix Grid & Twin Execution."""
-    acc = _active_account(user)
-    if not acc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No linked Deriv account found.",
-        )
-
-    max_stake_setting = (
-        await db.execute(select(SiteSetting).where(SiteSetting.key == "max_stake"))
-    ).scalar_one_or_none()
-    max_stake = float(max_stake_setting.value) if max_stake_setting else MAX_DERIV_STAKE
+    max_stake = await ensure_platform_open_and_get_max_stake(db)
+    await ensure_bot_enabled(db, payload.bot_slug)
+    acc = ensure_account_connected(_active_account(user))
 
     for leg in payload.trades:
+        await ensure_bot_enabled(db, leg.bot_slug)
         leg_checked = leg.model_copy(update={"confirm_real": payload.confirm_real or leg.confirm_real})
         validate_instant_trade(leg_checked, account_type=acc.account_type, max_stake=max_stake)
 
     total_exposure = round(sum(leg.stake for leg in payload.trades), 2)
+    if total_exposure > max_stake:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Batch total exposure (${total_exposure:.2f}) exceeds platform max_stake (${max_stake:.2f}).",
+        )
 
     token_plain = decrypt_secret(acc.encrypted_oauth_token)
     is_sandbox = token_plain.startswith("sandbox-")
@@ -265,22 +259,27 @@ async def execute_batch_trades(
             growth_rate=leg.growth_rate,
         )
 
-    try:
-        results = await asyncio.gather(*(_run_leg(leg) for leg in payload.trades))
-    except DerivAuthError as exc:
-        acc.needs_reconnect = True
-        await db.commit()
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=f"Deriv authorization expired; please reconnect account: {exc}",
-        ) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+    outcomes = await asyncio.gather(
+        *(_run_leg(leg) for leg in payload.trades),
+        return_exceptions=True,
+    )
 
     saved_rows: list[TradeLog] = []
     total_profit = 0.0
     wins = 0
-    for leg, res in zip(payload.trades, results):
+    first_auth_err: Optional[DerivAuthError] = None
+    first_val_err: Optional[ValueError] = None
+
+    for leg, res in zip(payload.trades, outcomes):
+        if isinstance(res, DerivAuthError):
+            if first_auth_err is None:
+                first_auth_err = res
+            continue
+        if isinstance(res, Exception):
+            if first_val_err is None:
+                first_val_err = ValueError(str(res))
+            continue
+
         profit = float(res["profit"])
         total_profit = round(total_profit + profit, 2)
         if res["status"] == "won":
@@ -305,6 +304,18 @@ async def execute_batch_trades(
         )
         db.add(row)
         saved_rows.append(row)
+
+    if first_auth_err is not None:
+        acc.needs_reconnect = True
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=f"Deriv authorization expired; please reconnect account: {first_auth_err}",
+        ) from first_auth_err
+    if first_val_err is not None:
+        if saved_rows:
+            await db.commit()
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(first_val_err)) from first_val_err
 
     await record_audit_event(
         db,
