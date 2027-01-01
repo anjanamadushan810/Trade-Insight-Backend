@@ -29,7 +29,10 @@ class Settings(BaseSettings):
     DATABASE_URL: str = "sqlite+aiosqlite:///./trade_insight.db"
     REDIS_URL: str = "redis://localhost:6379/0"
 
-    CORS_ORIGINS: str = "http://localhost:3000,http://127.0.0.1:3000"
+    CORS_ORIGINS: str = (
+        "http://localhost:3000,http://127.0.0.1:3000,"
+        "http://localhost:3001,http://127.0.0.1:3001"
+    )
 
     JWT_SECRET_KEY: str = "dev-only-change-this-trade-insight-jwt-secret-key"
     JWT_ALGORITHM: str = "HS256"
@@ -37,6 +40,8 @@ class Settings(BaseSettings):
     JWT_ACCESS_EXPIRE_MINUTES: int = 30
     JWT_REFRESH_EXPIRE_DAYS: int = 7
     AUTH_ENCRYPTION_KEY: str = "dev-only-change-this-32-byte-aes-gcm-secret-key!"
+    ADMIN_SEED_EMAIL: str = "admin@tradeinsight.local"
+    ADMIN_SEED_PASSWORD: str = "Admin@TradeInsight2027"
 
     DERIV_APP_ID: str = "1089"
     DERIV_OAUTH_CLIENT_ID: str = ""

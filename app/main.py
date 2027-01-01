@@ -6,6 +6,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from app.api.v1 import (
     accounts,
+    admin,
     admin_stub,
     auth,
     bots,
@@ -100,6 +101,7 @@ api_v1.include_router(trades.router)
 api_v1.include_router(copy_trading.router)
 api_v1.include_router(signals.router)
 api_v1.include_router(store.router)
+api_v1.include_router(admin.router)
 api_v1.include_router(admin_stub.router)
 app.include_router(api_v1)
 app.include_router(ws_router)

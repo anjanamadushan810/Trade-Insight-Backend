@@ -64,3 +64,5 @@ class BotPresetOut(BaseModel):
     barrier: Optional[str] = None
     description: str
     bot_route: str
+
+    model_config = {"from_attributes": True}

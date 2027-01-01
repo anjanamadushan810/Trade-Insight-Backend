@@ -18,6 +18,7 @@ class User(Base):
     deriv_user_id: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     email: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     display_name: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    password_hash: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     role: Mapped[str] = mapped_column(String(24), default="user", nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
@@ -156,6 +157,32 @@ class BotCatalogItem(Base):
     icon_key: Mapped[str] = mapped_column(String(48))
     sort_order: Mapped[int] = mapped_column(Integer, default=0)
     is_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+
+
+class BotPreset(Base):
+    """DB-backed curated presets displayed in the Bot Store and managed by Admin."""
+
+    __tablename__ = "bot_presets"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    slug: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(120))
+    tier: Mapped[str] = mapped_column(String(24), default="FREE")
+    category: Mapped[str] = mapped_column(String(48))
+    market: Mapped[str] = mapped_column(String(32))
+    contract_type: Mapped[str] = mapped_column(String(48))
+    strategy: Mapped[str] = mapped_column(String(32), default="fixed")
+    stake: Mapped[float] = mapped_column(Float, default=1.0)
+    take_profit: Mapped[float] = mapped_column(Float, default=10.0)
+    stop_loss: Mapped[float] = mapped_column(Float, default=10.0)
+    multiplier: Mapped[float] = mapped_column(Float, default=2.0)
+    max_steps: Mapped[int] = mapped_column(Integer, default=3)
+    barrier: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    description: Mapped[str] = mapped_column(Text, default="")
+    bot_route: Mapped[str] = mapped_column(String(120))
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
 
 
 class PlatformAnnouncement(Base):

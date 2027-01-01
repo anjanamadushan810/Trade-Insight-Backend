@@ -1,7 +1,18 @@
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.domain import BotCatalogItem, CopyStrategy, PlatformAnnouncement, SiteSetting
+from app.core.config import get_settings
+from app.core.security import hash_password
+from app.models.domain import (
+    BotCatalogItem,
+    BotPreset,
+    CopyStrategy,
+    PlatformAnnouncement,
+    SiteSetting,
+    User,
+)
+
+settings = get_settings()
 
 REMOVED_BOT_SLUGS = {"cloud-pilot", "tick-radar", "digit-pulse-pro"}
 
@@ -197,6 +208,99 @@ DEFAULT_COPY_STRATEGIES = [
     },
 ]
 
+DEFAULT_BOT_PRESETS = [
+    {
+        "slug": "low-risk-digit-shield",
+        "name": "Digit Differs Shield ($25+)",
+        "tier": "FREE",
+        "category": "Digits",
+        "market": "1HZ100V",
+        "contract_type": "DIGITDIFF",
+        "strategy": "fixed",
+        "stake": 1.0,
+        "take_profit": 5.0,
+        "stop_loss": 5.0,
+        "multiplier": 1.5,
+        "max_steps": 2,
+        "barrier": "4",
+        "description": "High-probability Digit Differs preset designed for small balances with flat stake.",
+        "bot_route": "/bots/precision-strike",
+        "is_active": True,
+    },
+    {
+        "slug": "v100-rise-precision-pilot",
+        "name": "V100 (1s) Rise Trend Vault",
+        "tier": "FREE",
+        "category": "Rise/Fall",
+        "market": "1HZ100V",
+        "contract_type": "CALL",
+        "strategy": "martingale",
+        "stake": 1.0,
+        "take_profit": 12.0,
+        "stop_loss": 15.0,
+        "multiplier": 2.1,
+        "max_steps": 4,
+        "barrier": None,
+        "description": "Strategy Vault Rise/Fall preset with 4-step capped martingale recovery.",
+        "bot_route": "/bots/strategy-vault",
+        "is_active": True,
+    },
+    {
+        "slug": "over-2-steady-compound",
+        "name": "Over 2 Steady Compounder",
+        "tier": "PRO",
+        "category": "Digits",
+        "market": "1HZ75V",
+        "contract_type": "DIGITOVER",
+        "strategy": "anti_martingale",
+        "stake": 1.0,
+        "take_profit": 15.0,
+        "stop_loss": 8.0,
+        "multiplier": 1.4,
+        "max_steps": 3,
+        "barrier": "2",
+        "description": "Scales stake gently on winning streaks while capping downside to $8.",
+        "bot_route": "/bots/precision-classic",
+        "is_active": True,
+    },
+    {
+        "slug": "accu-2pct-steady",
+        "name": "Accumulator 2% Growth Preset",
+        "tier": "FREE",
+        "category": "Accumulator",
+        "market": "1HZ100V",
+        "contract_type": "ACCU",
+        "strategy": "fixed",
+        "stake": 2.0,
+        "take_profit": 16.0,
+        "stop_loss": 10.0,
+        "multiplier": 1.5,
+        "max_steps": 3,
+        "barrier": None,
+        "description": "Balanced 2% tick-growth accumulator configuration for steady compounding.",
+        "bot_route": "/bots/growth-engine",
+        "is_active": True,
+    },
+    {
+        "slug": "matrix-differs-cycle",
+        "name": "Matrix Grid Differs Basket",
+        "tier": "PRO",
+        "category": "Multi-Market",
+        "market": "1HZ100V",
+        "contract_type": "DIGITDIFF",
+        "strategy": "martingale",
+        "stake": 2.0,
+        "take_profit": 20.0,
+        "stop_loss": 30.0,
+        "multiplier": 2.0,
+        "max_steps": 3,
+        "barrier": "0",
+        "description": "Multi-market cycle recovery basket targeting non-repeating cold digits.",
+        "bot_route": "/bots/matrix-grid",
+        "is_active": True,
+    },
+]
+
 
 async def seed_initial_data(db: AsyncSession) -> None:
     """Idempotently sync the 9 active bots catalog, copy strategies, announcements, and settings."""
@@ -213,17 +317,11 @@ async def seed_initial_data(db: AsyncSession) -> None:
         row = existing_catalog.get(item["slug"])
         if not row:
             db.add(BotCatalogItem(**item))
-        else:
-            row.name = item["name"]
-            row.tagline = item["tagline"]
-            row.category = item["category"]
-            row.contract_type = item["contract_type"]
-            row.badge = item["badge"]
-            row.risk_level = item["risk_level"]
-            row.route = item["route"]
-            row.icon_key = item["icon_key"]
-            row.sort_order = item["sort_order"]
-            row.is_enabled = True
+
+    existing_presets = (await db.execute(select(BotPreset.id).limit(1))).first()
+    if not existing_presets:
+        for preset in DEFAULT_BOT_PRESETS:
+            db.add(BotPreset(**preset))
 
     existing_copy = (await db.execute(select(CopyStrategy.id).limit(1))).first()
     if not existing_copy:
@@ -244,4 +342,37 @@ async def seed_initial_data(db: AsyncSession) -> None:
         elif k == "max_stake" and existing_settings[k].value == "500.0":
             existing_settings[k].value = v
 
+    await seed_dev_admin(db)
     await db.commit()
+
+
+async def seed_dev_admin(db: AsyncSession) -> None:
+    """Seed a development-only Admin user when ENVIRONMENT == 'development'."""
+    if settings.ENVIRONMENT.strip().lower() != "development":
+        return
+
+    email = settings.ADMIN_SEED_EMAIL.strip().lower()
+    password = settings.ADMIN_SEED_PASSWORD.strip()
+    if not email or len(password) < 8:
+        return
+
+    existing = (
+        await db.execute(select(User).where(User.email == email))
+    ).scalar_one_or_none()
+    if existing:
+        if existing.role != "admin":
+            existing.role = "admin"
+        if not existing.password_hash:
+            existing.password_hash = hash_password(password)
+        return
+
+    db.add(
+        User(
+            deriv_user_id="TI_DEV_ADMIN",
+            email=email,
+            display_name="Trade Insight Admin",
+            password_hash=hash_password(password),
+            role="admin",
+            is_active=True,
+        )
+    )

@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import hmac
 import os
 import secrets
 from datetime import datetime, timedelta, timezone
@@ -103,3 +104,44 @@ def extract_token_subject_id(payload: Optional[Dict[str, Any]]) -> Optional[int]
         return uid if uid > 0 else None
     except (TypeError, ValueError):
         return None
+
+
+_PBKDF2_ITERATIONS = 310_000
+
+
+def hash_password(plain_password: str) -> str:
+    """Hash an admin password with random 16-byte salt using PBKDF2-HMAC-SHA256."""
+    if not plain_password or len(plain_password) < 8:
+        raise ValueError("Password must be at least 8 characters")
+    salt = secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256",
+        plain_password.encode("utf-8"),
+        salt.encode("ascii"),
+        _PBKDF2_ITERATIONS,
+    )
+    return f"pbkdf2_sha256${_PBKDF2_ITERATIONS}${salt}${digest.hex()}"
+
+
+def verify_password(plain_password: str, stored_hash: Optional[str]) -> bool:
+    """Constant-time verification against a stored PBKDF2-HMAC-SHA256 hash."""
+    if not plain_password or not stored_hash:
+        return False
+    parts = stored_hash.split("$")
+    if len(parts) != 4 or parts[0] != "pbkdf2_sha256":
+        return False
+    try:
+        iterations = int(parts[1])
+        salt = parts[2]
+        expected_hex = parts[3]
+    except ValueError:
+        return False
+    if iterations < 100_000 or not salt or not expected_hex:
+        return False
+    derived = hashlib.pbkdf2_hmac(
+        "sha256",
+        plain_password.encode("utf-8"),
+        salt.encode("ascii"),
+        iterations,
+    ).hex()
+    return hmac.compare_digest(derived, expected_hex)
