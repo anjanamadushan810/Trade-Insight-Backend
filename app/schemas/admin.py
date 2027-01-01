@@ -339,6 +339,8 @@ class AdminAuditLogOut(BaseModel):
 class AdminBotSessionOut(BaseModel):
     id: int
     user_id: int
+    user_display_name: Optional[str] = None
+    user_deriv_id: Optional[str] = None
     account_login_id: str
     bot_slug: str
     bot_name: Optional[str] = None
@@ -362,6 +364,8 @@ class AdminBotSessionOut(BaseModel):
 class AdminTradeLogOut(BaseModel):
     id: int
     user_id: int
+    user_display_name: Optional[str] = None
+    user_deriv_id: Optional[str] = None
     session_id: Optional[int] = None
     bot_slug: Optional[str] = None
     bot_name: Optional[str] = None
@@ -379,6 +383,7 @@ class AdminTradeLogOut(BaseModel):
     executed_at: datetime
     settled_at: Optional[datetime] = None
     high_risk_flag: bool = False
+    risk_alert: Optional[str] = None
 
 
 class AdminUser360Out(BaseModel):
@@ -403,3 +408,32 @@ class AdminUserRolePatchIn(BaseModel):
 class AdminSandboxBalancePatchIn(BaseModel):
     sandbox_balance: float = Field(..., ge=0.0, le=100000.0)
     reason: Optional[str] = Field(default=None, max_length=300)
+
+
+class AdminKillSwitchIn(BaseModel):
+    confirm_phrase: str = Field(..., min_length=4, max_length=32)
+    reason: str = Field(..., min_length=4, max_length=300)
+
+
+class AdminKillSwitchOut(BaseModel):
+    status: str
+    stopped_count: int
+    reason: str
+    executed_at: datetime
+
+
+class AdminTradesListOut(BaseModel):
+    items: List[AdminTradeLogOut]
+    total: int
+    total_volume: float
+    net_pnl: float
+    flagged_count: int
+    limit: int
+    offset: int
+
+
+class AdminAuditLogsListOut(BaseModel):
+    items: List[AdminAuditLogOut]
+    total: int
+    limit: int
+    offset: int

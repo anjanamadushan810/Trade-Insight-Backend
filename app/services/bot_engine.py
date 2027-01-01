@@ -282,77 +282,119 @@ class BotEngine:
         self._user_bot_sessions.setdefault(user.id, {})[config.bot_slug] = session_row.id
         return session_row
 
-    async def pause_session(self, session_id: int, user_id: int) -> Optional[BotSession]:
+    async def pause_session(
+        self,
+        session_id: int,
+        user_id: Optional[int],
+        *,
+        admin_override: bool = False,
+    ) -> Optional[BotSession]:
         rt = self._sessions.get(session_id)
-        if not rt or rt.user_id != user_id or rt.task.done():
+        if rt:
+            if not admin_override and rt.user_id != user_id:
+                return None
+            if rt.task.done() and not admin_override:
+                return None
+            if not rt.task.done():
+                rt.pause_event.clear()
+        elif not admin_override:
             return None
-        rt.pause_event.clear()
-        async with AsyncSessionLocal() as db:
-            row = (
-                await db.execute(
-                    select(BotSession).where(BotSession.id == session_id, BotSession.user_id == user_id)
-                )
-            ).scalar_one_or_none()
-            if row:
-                row.status = "paused"
-                await db.commit()
-                await db.refresh(row)
-                await self._broadcast_bot_status(
-                    user_id=user_id,
-                    session_row=row,
-                    phase="paused",
-                    current_stake=rt.current_stake,
-                    step=rt.step,
-                    cum_loss=rt.cum_loss,
-                )
-                bot_label = get_bot_display_name(row.bot_slug) or row.bot_slug
-                await ws_manager.emit_console_log(
-                    user_id,
-                    f"{bot_label} session #{row.id} paused by user.",
-                    level="warn",
-                    category="trades",
-                )
-            return row
 
-    async def resume_session(self, session_id: int, user_id: int) -> Optional[BotSession]:
-        rt = self._sessions.get(session_id)
-        if not rt or rt.user_id != user_id or rt.task.done():
-            return None
         async with AsyncSessionLocal() as db:
-            row = (
-                await db.execute(
-                    select(BotSession).where(BotSession.id == session_id, BotSession.user_id == user_id)
-                )
-            ).scalar_one_or_none()
-            if row:
-                row.status = "running"
-                await db.commit()
-                await db.refresh(row)
-                await self._broadcast_bot_status(
-                    user_id=user_id,
-                    session_row=row,
-                    phase="running",
-                    current_stake=rt.current_stake,
-                    step=rt.step,
-                    cum_loss=rt.cum_loss,
-                )
-                bot_label = get_bot_display_name(row.bot_slug) or row.bot_slug
-                await ws_manager.emit_console_log(
-                    user_id,
-                    f"{bot_label} session #{row.id} resumed.",
-                    level="success",
-                    category="trades",
-                )
+            stmt = select(BotSession).where(BotSession.id == session_id)
+            if not admin_override:
+                stmt = stmt.where(BotSession.user_id == user_id)
+            row = (await db.execute(stmt)).scalar_one_or_none()
+            if not row or (
+                row.status not in ("running", "analyzing", "open_trade")
+                and not (admin_override and rt is not None)
+            ):
+                return None
+            row.status = "paused"
+            await db.commit()
+            await db.refresh(row)
+
+        target_uid = row.user_id
+        current_stake = rt.current_stake if rt else row.stake
+        step = rt.step if rt else 0
+        cum_loss = rt.cum_loss if rt else 0.0
+        await self._broadcast_bot_status(
+            user_id=target_uid,
+            session_row=row,
+            phase="paused",
+            current_stake=current_stake,
+            step=step,
+            cum_loss=cum_loss,
+        )
+        bot_label = get_bot_display_name(row.bot_slug) or row.bot_slug
+        actor = "Admin" if admin_override else "user"
+        await ws_manager.emit_console_log(
+            target_uid,
+            f"{bot_label} session #{row.id} paused by {actor}.",
+            level="warn",
+            category="trades",
+        )
+        return row
+
+    async def resume_session(
+        self,
+        session_id: int,
+        user_id: Optional[int],
+        *,
+        admin_override: bool = False,
+    ) -> Optional[BotSession]:
+        rt = self._sessions.get(session_id)
+        if not rt or rt.task.done():
+            return None
+        if not admin_override and rt.user_id != user_id:
+            return None
+
+        async with AsyncSessionLocal() as db:
+            stmt = select(BotSession).where(BotSession.id == session_id)
+            if not admin_override:
+                stmt = stmt.where(BotSession.user_id == user_id)
+            row = (await db.execute(stmt)).scalar_one_or_none()
+            if not row:
+                return None
+            row.status = "running"
+            await db.commit()
+            await db.refresh(row)
+
+        target_uid = row.user_id
+        await self._broadcast_bot_status(
+            user_id=target_uid,
+            session_row=row,
+            phase="running",
+            current_stake=rt.current_stake,
+            step=rt.step,
+            cum_loss=rt.cum_loss,
+        )
+        bot_label = get_bot_display_name(row.bot_slug) or row.bot_slug
+        actor = "by Admin" if admin_override else ""
+        suffix = f" {actor}" if actor else ""
+        await ws_manager.emit_console_log(
+            target_uid,
+            f"{bot_label} session #{row.id} resumed{suffix}.",
+            level="success",
+            category="trades",
+        )
         rt.pause_event.set()
         return row
 
-    async def stop_session(self, session_id: int, user_id: int, reason: str = "stopped_manual") -> Optional[BotSession]:
+    async def stop_session(
+        self,
+        session_id: int,
+        user_id: Optional[int],
+        reason: str = "stopped_manual",
+        *,
+        admin_override: bool = False,
+    ) -> Optional[BotSession]:
         rt = self._sessions.get(session_id)
         last_stake = rt.current_stake if rt else None
         last_step = rt.step if rt else 0
         last_cum = rt.cum_loss if rt else 0.0
 
-        if rt and rt.user_id == user_id:
+        if rt and (admin_override or rt.user_id == user_id):
             if not rt.task.done():
                 rt.task.cancel()
                 try:
@@ -360,18 +402,17 @@ class BotEngine:
                 except asyncio.CancelledError:
                     pass
             self._sessions.pop(session_id, None)
-            user_map = self._user_bot_sessions.get(user_id)
+            user_map = self._user_bot_sessions.get(rt.user_id)
             if user_map and user_map.get(rt.bot_slug) == session_id:
                 user_map.pop(rt.bot_slug, None)
                 if not user_map:
-                    self._user_bot_sessions.pop(user_id, None)
+                    self._user_bot_sessions.pop(rt.user_id, None)
 
         async with AsyncSessionLocal() as db:
-            row = (
-                await db.execute(
-                    select(BotSession).where(BotSession.id == session_id, BotSession.user_id == user_id)
-                )
-            ).scalar_one_or_none()
+            stmt = select(BotSession).where(BotSession.id == session_id)
+            if not admin_override:
+                stmt = stmt.where(BotSession.user_id == user_id)
+            row = (await db.execute(stmt)).scalar_one_or_none()
             if row and row.status in ("running", "analyzing", "open_trade", "paused"):
                 row.status = reason
                 row.ended_at = datetime.now(timezone.utc)
@@ -380,7 +421,7 @@ class BotEngine:
 
         if row:
             await self._broadcast_bot_status(
-                user_id=user_id,
+                user_id=row.user_id,
                 session_row=row,
                 phase=reason,
                 current_stake=last_stake if last_stake is not None else row.stake,
@@ -389,12 +430,66 @@ class BotEngine:
             )
             bot_label = get_bot_display_name(row.bot_slug) or row.bot_slug
             await ws_manager.emit_console_log(
-                user_id,
+                row.user_id,
                 f"{bot_label} session #{row.id} stopped ({reason}) · Final P/L: {row.net_pnl:+.2f}",
                 level="warn",
                 category="trades",
             )
         return row
+
+    async def admin_kill_all_sessions(
+        self, reason: str = "stopped_admin_killswitch"
+    ) -> int:
+        """Emergency global kill-switch: cancel all live tasks and halt all active DB sessions."""
+        snapshots: dict[int, tuple[float, int, float]] = {}
+        for sid, rt in list(self._sessions.items()):
+            snapshots[sid] = (rt.current_stake, rt.step, rt.cum_loss)
+            if not rt.task.done():
+                rt.task.cancel()
+                try:
+                    await rt.task
+                except asyncio.CancelledError:
+                    pass
+        self._sessions.clear()
+        self._user_bot_sessions.clear()
+
+        now = datetime.now(timezone.utc)
+        stopped_rows: List[BotSession] = []
+        async with AsyncSessionLocal() as db:
+            rows = (
+                await db.execute(
+                    select(BotSession).where(
+                        BotSession.status.in_(("running", "analyzing", "open_trade", "paused"))
+                    )
+                )
+            ).scalars().all()
+            for row in rows:
+                row.status = reason
+                row.ended_at = now
+                stopped_rows.append(row)
+            if stopped_rows:
+                await db.commit()
+                for row in stopped_rows:
+                    await db.refresh(row)
+
+        for row in stopped_rows:
+            cur_stake, step, cum_loss = snapshots.get(row.id, (row.stake, 0, 0.0))
+            await self._broadcast_bot_status(
+                user_id=row.user_id,
+                session_row=row,
+                phase=reason,
+                current_stake=cur_stake,
+                step=step,
+                cum_loss=cum_loss,
+            )
+            bot_label = get_bot_display_name(row.bot_slug) or row.bot_slug
+            await ws_manager.emit_console_log(
+                row.user_id,
+                f"EMERGENCY KILL-SWITCH: {bot_label} session #{row.id} halted by Admin.",
+                level="error",
+                category="system",
+            )
+        return len(stopped_rows)
 
     async def _broadcast_bot_status(
         self,

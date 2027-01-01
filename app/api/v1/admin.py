@@ -1,8 +1,12 @@
+import csv
+import io
+import json
 from collections import defaultdict
 from datetime import datetime, timezone
 from typing import List, Literal, Optional
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
+from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -37,6 +41,7 @@ from app.schemas.admin import (
     AdminAnnouncementOut,
     AdminAnnouncementUpdateIn,
     AdminAuditLogOut,
+    AdminAuditLogsListOut,
     AdminBotCatalogOut,
     AdminBotCatalogReorderIn,
     AdminBotCatalogUpdateIn,
@@ -55,11 +60,14 @@ from app.schemas.admin import (
     AdminDerivAppUpdateIn,
     AdminGuardrailsOut,
     AdminGuardrailsUpdateIn,
+    AdminKillSwitchIn,
+    AdminKillSwitchOut,
     AdminLoginIn,
     AdminMaintenanceToggleIn,
     AdminOverviewOut,
     AdminSandboxBalancePatchIn,
     AdminTradeLogOut,
+    AdminTradesListOut,
     AdminUser360Out,
     AdminUserRolePatchIn,
     AdminUsersListOut,
@@ -68,6 +76,7 @@ from app.schemas.admin import (
 )
 from app.schemas.auth import AuthSessionOut
 from app.services.audit_service import extract_client_ip, record_audit_event
+from app.services.bot_engine import bot_engine
 from app.services.bot_names import get_bot_display_name
 
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -1139,21 +1148,39 @@ def _to_admin_user_summary(
     )
 
 
-def _to_admin_session_out(row: BotSession) -> AdminBotSessionOut:
+def _to_admin_session_out(
+    row: BotSession,
+    owner: Optional[User] = None,
+) -> AdminBotSessionOut:
     base = _to_session_out(row)
     return AdminBotSessionOut(
         **base.model_dump(),
         user_id=row.user_id,
+        user_display_name=owner.display_name if owner else None,
+        user_deriv_id=owner.deriv_user_id if owner else None,
         bot_name=get_bot_display_name(row.bot_slug) or row.bot_slug.replace("-", " ").title(),
     )
 
 
-def _to_admin_trade_out(row: TradeLog) -> AdminTradeLogOut:
+def _to_admin_trade_out(
+    row: TradeLog,
+    owner: Optional[User] = None,
+) -> AdminTradeLogOut:
     base = _to_trade_out(row)
+    is_loss_alert = float(row.profit) <= -1000.0
+    is_stake_alert = float(row.buy_price) >= 1000.0
+    risk_alert: Optional[str] = None
+    if is_loss_alert:
+        risk_alert = "LARGE_LOSS"
+    elif is_stake_alert:
+        risk_alert = "HIGH_STAKE"
     return AdminTradeLogOut(
         **base.model_dump(),
         user_id=row.user_id,
-        high_risk_flag=float(row.buy_price) >= 1000.0 or float(row.profit) <= -1000.0,
+        user_display_name=owner.display_name if owner else None,
+        user_deriv_id=owner.deriv_user_id if owner else None,
+        high_risk_flag=is_loss_alert or is_stake_alert,
+        risk_alert=risk_alert,
     )
 
 
@@ -1450,6 +1477,7 @@ async def admin_force_account_reconnect(
     return _to_admin_account_out(acc)
 
 
+
 @router.patch("/accounts/{login_id}/sandbox-balance", response_model=AdminDerivAccountOut)
 async def admin_patch_sandbox_balance(
     login_id: str,
@@ -1492,3 +1520,470 @@ async def admin_patch_sandbox_balance(
     await db.commit()
     await db.refresh(acc)
     return _to_admin_account_out(acc)
+
+
+# ---------------------------------------------------------------------------
+# Phase AB4: Bot Fleet Control, Kill-Switch, Trade Surveillance & Audit Logs
+# ---------------------------------------------------------------------------
+
+
+@router.get("/bots/sessions", response_model=List[AdminBotSessionOut])
+async def list_admin_bot_fleet_sessions(
+    bot_slug: Optional[str] = Query(default=None),
+    market: Optional[str] = Query(default=None),
+    status_filter: Optional[str] = Query(default=None, alias="status"),
+    user_id: Optional[int] = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    _: User = Depends(require_admin_user),
+    db: AsyncSession = Depends(get_db),
+) -> List[AdminBotSessionOut]:
+    """List cross-user bot sessions merged with live bot_engine runtime recovery telemetry."""
+    stmt = select(BotSession).order_by(BotSession.id.desc())
+    if bot_slug:
+        stmt = stmt.where(BotSession.bot_slug == bot_slug.strip().lower())
+    if market:
+        stmt = stmt.where(BotSession.market == market.strip())
+    if status_filter:
+        stmt = stmt.where(BotSession.status == status_filter.strip())
+    if user_id is not None:
+        stmt = stmt.where(BotSession.user_id == user_id)
+
+    rows = (await db.execute(stmt.offset(offset).limit(limit))).scalars().all()
+    users = {u.id: u for u in (await db.execute(select(User))).scalars().all()}
+    return [_to_admin_session_out(r, owner=users.get(r.user_id)) for r in rows]
+
+
+@router.post("/bots/kill-switch", response_model=AdminKillSwitchOut)
+async def trigger_admin_bot_kill_switch(
+    body: AdminKillSwitchIn,
+    request: Request,
+    admin: User = Depends(require_admin_user),
+    db: AsyncSession = Depends(get_db),
+) -> AdminKillSwitchOut:
+    """Emergency global kill-switch: requires typed 'KILLSWITCH' phrase and halts all active bots."""
+    if body.confirm_phrase.strip() != "KILLSWITCH":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Confirmation phrase must equal 'KILLSWITCH'",
+        )
+
+    stopped_count = await bot_engine.admin_kill_all_sessions(reason="stopped_admin_killswitch")
+    clean_reason = body.reason.strip()
+    now = datetime.now(timezone.utc)
+    await record_audit_event(
+        db,
+        user_id=admin.id,
+        action="admin_bot_kill_switch",
+        resource_type="bot_fleet",
+        resource_id=str(stopped_count),
+        ip_address=extract_client_ip(request),
+        detail={"stopped_count": stopped_count, "reason": clean_reason},
+        commit=True,
+    )
+    return AdminKillSwitchOut(
+        status="executed",
+        stopped_count=stopped_count,
+        reason=clean_reason,
+        executed_at=now,
+    )
+
+
+async def _admin_control_bot_session(
+    session_id: int,
+    action: Literal["pause", "resume", "stop"],
+    request: Request,
+    body: Optional[AdminActionReasonIn],
+    admin: User,
+    db: AsyncSession,
+) -> AdminBotSessionOut:
+    reason = body.reason.strip() if body and body.reason and body.reason.strip() else f"admin_{action}"
+    if action == "pause":
+        row = await bot_engine.pause_session(session_id=session_id, user_id=None, admin_override=True)
+        audit_action = "admin_pause_bot"
+    elif action == "resume":
+        row = await bot_engine.resume_session(session_id=session_id, user_id=None, admin_override=True)
+        audit_action = "admin_resume_bot"
+    else:
+        row = await bot_engine.stop_session(
+            session_id=session_id, user_id=None, reason="stopped_admin", admin_override=True
+        )
+        audit_action = "admin_stop_bot"
+
+    if not row:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Bot session #{session_id} not available for '{action}'",
+        )
+
+    await record_audit_event(
+        db,
+        user_id=admin.id,
+        action=audit_action,
+        resource_type="bot_session",
+        resource_id=str(row.id),
+        account_login_id=row.account_login_id,
+        ip_address=extract_client_ip(request),
+        detail={
+            "target_user_id": row.user_id,
+            "bot_slug": row.bot_slug,
+            "status": row.status,
+            "reason": reason,
+        },
+        commit=True,
+    )
+    owner = (await db.execute(select(User).where(User.id == row.user_id))).scalar_one_or_none()
+    return _to_admin_session_out(row, owner=owner)
+
+
+@router.post("/bots/{session_id}/pause", response_model=AdminBotSessionOut)
+async def admin_pause_bot_session(
+    session_id: int,
+    request: Request,
+    body: Optional[AdminActionReasonIn] = Body(default=None),
+    admin: User = Depends(require_admin_user),
+    db: AsyncSession = Depends(get_db),
+) -> AdminBotSessionOut:
+    return await _admin_control_bot_session(session_id, "pause", request, body, admin, db)
+
+
+@router.post("/bots/{session_id}/resume", response_model=AdminBotSessionOut)
+async def admin_resume_bot_session(
+    session_id: int,
+    request: Request,
+    body: Optional[AdminActionReasonIn] = Body(default=None),
+    admin: User = Depends(require_admin_user),
+    db: AsyncSession = Depends(get_db),
+) -> AdminBotSessionOut:
+    return await _admin_control_bot_session(session_id, "resume", request, body, admin, db)
+
+
+@router.post("/bots/{session_id}/stop", response_model=AdminBotSessionOut)
+async def admin_stop_bot_session(
+    session_id: int,
+    request: Request,
+    body: Optional[AdminActionReasonIn] = Body(default=None),
+    admin: User = Depends(require_admin_user),
+    db: AsyncSession = Depends(get_db),
+) -> AdminBotSessionOut:
+    return await _admin_control_bot_session(session_id, "stop", request, body, admin, db)
+
+
+async def _query_admin_trades(
+    db: AsyncSession,
+    *,
+    user_id: Optional[int],
+    bot_slug: Optional[str],
+    market: Optional[str],
+    status_filter: Optional[str],
+    min_stake: Optional[float],
+    high_risk_only: bool,
+) -> tuple[List[TradeLog], dict[int, User]]:
+    stmt = select(TradeLog).order_by(TradeLog.id.desc())
+    if user_id is not None:
+        stmt = stmt.where(TradeLog.user_id == user_id)
+    if bot_slug:
+        stmt = stmt.where(TradeLog.bot_slug == bot_slug.strip().lower())
+    if market:
+        stmt = stmt.where(TradeLog.market == market.strip())
+    if status_filter:
+        stmt = stmt.where(TradeLog.status == status_filter.strip())
+    if min_stake is not None:
+        stmt = stmt.where(TradeLog.buy_price >= float(min_stake))
+
+    rows = (await db.execute(stmt)).scalars().all()
+    if high_risk_only:
+        rows = [r for r in rows if float(r.buy_price) >= 1000.0 or float(r.profit) <= -1000.0]
+
+    users = {u.id: u for u in (await db.execute(select(User))).scalars().all()}
+    return list(rows), users
+
+
+@router.get("/trades", response_model=AdminTradesListOut)
+async def list_admin_trades(
+    user_id: Optional[int] = Query(default=None),
+    bot_slug: Optional[str] = Query(default=None),
+    market: Optional[str] = Query(default=None),
+    status_filter: Optional[str] = Query(default=None, alias="status"),
+    min_stake: Optional[float] = Query(default=None, ge=0.0, le=5000.0),
+    high_risk_only: bool = Query(default=False),
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    _: User = Depends(require_admin_user),
+    db: AsyncSession = Depends(get_db),
+) -> AdminTradesListOut:
+    """Return platform-wide trade ledger with exposure totals and risk flags."""
+    rows, users = await _query_admin_trades(
+        db,
+        user_id=user_id,
+        bot_slug=bot_slug,
+        market=market,
+        status_filter=status_filter,
+        min_stake=min_stake,
+        high_risk_only=high_risk_only,
+    )
+    total_volume = round(sum(float(r.buy_price) for r in rows), 2)
+    net_pnl = round(sum(float(r.profit) for r in rows), 2)
+    flagged_count = sum(
+        1 for r in rows if float(r.buy_price) >= 1000.0 or float(r.profit) <= -1000.0
+    )
+    page = rows[offset : offset + limit]
+    return AdminTradesListOut(
+        items=[_to_admin_trade_out(r, owner=users.get(r.user_id)) for r in page],
+        total=len(rows),
+        total_volume=total_volume,
+        net_pnl=net_pnl,
+        flagged_count=flagged_count,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.get("/trades/export")
+async def export_admin_trades_csv(
+    request: Request,
+    user_id: Optional[int] = Query(default=None),
+    bot_slug: Optional[str] = Query(default=None),
+    market: Optional[str] = Query(default=None),
+    status_filter: Optional[str] = Query(default=None, alias="status"),
+    min_stake: Optional[float] = Query(default=None, ge=0.0, le=5000.0),
+    high_risk_only: bool = Query(default=False),
+    admin: User = Depends(require_admin_user),
+    db: AsyncSession = Depends(get_db),
+) -> StreamingResponse:
+    """Export platform-wide surveillance trades CSV and record immutable export audit event."""
+    rows, users = await _query_admin_trades(
+        db,
+        user_id=user_id,
+        bot_slug=bot_slug,
+        market=market,
+        status_filter=status_filter,
+        min_stake=min_stake,
+        high_risk_only=high_risk_only,
+    )
+    await record_audit_event(
+        db,
+        user_id=admin.id,
+        action="admin_export_trades",
+        resource_type="trade_surveillance",
+        resource_id=str(len(rows)),
+        ip_address=extract_client_ip(request),
+        detail={"rows": len(rows), "high_risk_only": high_risk_only, "min_stake": min_stake},
+        commit=True,
+    )
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        [
+            "ID",
+            "User ID",
+            "Trader",
+            "Bot",
+            "Account",
+            "Contract ID",
+            "Market",
+            "Contract Type",
+            "Barrier",
+            "Stake",
+            "Payout",
+            "Profit",
+            "Status",
+            "Risk Alert",
+            "Executed At",
+        ]
+    )
+    for r in rows:
+        item = _to_admin_trade_out(r, owner=users.get(r.user_id))
+        writer.writerow(
+            [
+                item.id,
+                item.user_id,
+                item.user_display_name or item.user_deriv_id or f"User#{item.user_id}",
+                item.bot_name or item.bot_slug or "Terminal",
+                item.account_login_id or "",
+                item.deriv_contract_id or "",
+                item.market,
+                item.contract_type,
+                item.barrier or "",
+                f"{item.buy_price:.2f}",
+                f"{item.payout:.2f}",
+                f"{item.profit:.2f}",
+                item.status,
+                item.risk_alert or "",
+                item.executed_at.isoformat(),
+            ]
+        )
+
+    buf.seek(0)
+    return StreamingResponse(
+        iter([buf.getvalue()]),
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=trade_insight_admin_trades.csv"},
+    )
+
+
+def _match_audit_category(row: AuditLog, category: str) -> bool:
+    act = (row.action or "").lower()
+    res = (row.resource_type or "").lower()
+    if category == "admin":
+        return act.startswith("admin_")
+    if category == "auth":
+        return act.startswith("auth.") or "login" in act or res == "auth"
+    if category == "bot":
+        return act.startswith("bot.") or "bot" in res
+    if category == "trade":
+        return act.startswith("trade.") or "trade" in res
+    if category == "account":
+        return act.startswith("account.") or res == "deriv_account"
+    if category == "copy_trading":
+        return act.startswith("copy_trading.") or "copy_" in res
+    return True
+
+
+async def _query_admin_audit_logs(
+    db: AsyncSession,
+    *,
+    category: Optional[str],
+    user_id: Optional[int],
+    action: Optional[str],
+    date_from: Optional[datetime],
+    date_to: Optional[datetime],
+    search: Optional[str],
+) -> List[AuditLog]:
+    stmt = select(AuditLog).order_by(AuditLog.id.desc())
+    if user_id is not None:
+        stmt = stmt.where(AuditLog.user_id == user_id)
+    if action:
+        stmt = stmt.where(AuditLog.action == action.strip())
+    if date_from is not None:
+        dt_from = date_from if date_from.tzinfo else date_from.replace(tzinfo=timezone.utc)
+        stmt = stmt.where(AuditLog.created_at >= dt_from)
+    if date_to is not None:
+        dt_to = date_to if date_to.tzinfo else date_to.replace(tzinfo=timezone.utc)
+        stmt = stmt.where(AuditLog.created_at <= dt_to)
+
+    rows = (await db.execute(stmt)).scalars().all()
+    if category:
+        rows = [r for r in rows if _match_audit_category(r, category)]
+    if search and search.strip():
+        q = search.strip().lower()
+        rows = [
+            r
+            for r in rows
+            if q in (r.action or "").lower()
+            or q in (r.resource_type or "").lower()
+            or q in (r.resource_id or "").lower()
+            or q in (r.account_login_id or "").lower()
+            or q in (r.detail_json or "").lower()
+        ]
+    return list(rows)
+
+
+@router.get("/audit-logs", response_model=AdminAuditLogsListOut)
+async def list_admin_audit_logs(
+    category: Optional[Literal["auth", "admin", "bot", "trade", "account", "copy_trading"]] = Query(
+        default=None
+    ),
+    user_id: Optional[int] = Query(default=None),
+    action: Optional[str] = Query(default=None),
+    date_from: Optional[datetime] = Query(default=None),
+    date_to: Optional[datetime] = Query(default=None),
+    search: Optional[str] = Query(default=None, max_length=120),
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    _: User = Depends(require_admin_user),
+    db: AsyncSession = Depends(get_db),
+) -> AdminAuditLogsListOut:
+    """Query immutable compliance audit logs with category, actor, action, and date range filters."""
+    rows = await _query_admin_audit_logs(
+        db,
+        category=category,
+        user_id=user_id,
+        action=action,
+        date_from=date_from,
+        date_to=date_to,
+        search=search,
+    )
+    page = rows[offset : offset + limit]
+    return AdminAuditLogsListOut(
+        items=[AdminAuditLogOut.model_validate(r) for r in page],
+        total=len(rows),
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.get("/audit-logs/export")
+async def export_admin_audit_logs(
+    request: Request,
+    export_format: Literal["csv", "json"] = Query(default="csv", alias="format"),
+    category: Optional[Literal["auth", "admin", "bot", "trade", "account", "copy_trading"]] = Query(
+        default=None
+    ),
+    user_id: Optional[int] = Query(default=None),
+    action: Optional[str] = Query(default=None),
+    date_from: Optional[datetime] = Query(default=None),
+    date_to: Optional[datetime] = Query(default=None),
+    search: Optional[str] = Query(default=None, max_length=120),
+    admin: User = Depends(require_admin_user),
+    db: AsyncSession = Depends(get_db),
+) -> StreamingResponse:
+    """Export filtered audit logs as CSV or JSON and log the compliance export event."""
+    rows = await _query_admin_audit_logs(
+        db,
+        category=category,
+        user_id=user_id,
+        action=action,
+        date_from=date_from,
+        date_to=date_to,
+        search=search,
+    )
+    await record_audit_event(
+        db,
+        user_id=admin.id,
+        action="admin_export_audit_logs",
+        resource_type="audit_log",
+        resource_id=str(len(rows)),
+        ip_address=extract_client_ip(request),
+        detail={"format": export_format, "rows": len(rows), "category": category},
+        commit=True,
+    )
+
+    if export_format == "json":
+        payload = json.dumps(
+            [AdminAuditLogOut.model_validate(r).model_dump(mode="json") for r in rows],
+            indent=2,
+        )
+        return StreamingResponse(
+            iter([payload]),
+            media_type="application/json",
+            headers={"Content-Disposition": "attachment; filename=trade_insight_audit_logs.json"},
+        )
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        ["ID", "User ID", "Action", "Resource Type", "Resource ID", "Account", "IP Address", "Detail JSON", "Created At"]
+    )
+    for r in rows:
+        writer.writerow(
+            [
+                r.id,
+                r.user_id if r.user_id is not None else "",
+                r.action,
+                r.resource_type,
+                r.resource_id or "",
+                r.account_login_id or "",
+                r.ip_address or "",
+                r.detail_json,
+                r.created_at.isoformat(),
+            ]
+        )
+
+    buf.seek(0)
+    return StreamingResponse(
+        iter([buf.getvalue()]),
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=trade_insight_audit_logs.csv"},
+    )
