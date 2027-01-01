@@ -1,14 +1,16 @@
 from collections import defaultdict
 from datetime import datetime, timezone
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.api.v1.bots import _to_session_out
 from app.api.v1.copy_trading import SPARKLINES
 from app.api.v1.deriv_oauth import issue_auth_session
+from app.api.v1.trades import _to_trade_out
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.deps import require_admin_user
@@ -16,6 +18,7 @@ from app.core.rate_limiter import enforce_ip_rate_limit
 from app.core.security import encrypt_secret, verify_password
 from app.core.seed import REMOVED_BOT_SLUGS
 from app.models.domain import (
+    AuditLog,
     BotCatalogItem,
     BotPreset,
     BotSession,
@@ -33,6 +36,7 @@ from app.schemas.admin import (
     AdminAnnouncementCreateIn,
     AdminAnnouncementOut,
     AdminAnnouncementUpdateIn,
+    AdminAuditLogOut,
     AdminBotCatalogOut,
     AdminBotCatalogReorderIn,
     AdminBotCatalogUpdateIn,
@@ -40,10 +44,12 @@ from app.schemas.admin import (
     AdminBotPresetCreateIn,
     AdminBotPresetOut,
     AdminBotPresetUpdateIn,
+    AdminBotSessionOut,
     AdminCopyStrategyCreateIn,
     AdminCopyStrategyOut,
     AdminCopyStrategyUpdateIn,
     AdminCopySubscriptionOut,
+    AdminDerivAccountOut,
     AdminDerivAppCreateIn,
     AdminDerivAppOut,
     AdminDerivAppUpdateIn,
@@ -52,6 +58,13 @@ from app.schemas.admin import (
     AdminLoginIn,
     AdminMaintenanceToggleIn,
     AdminOverviewOut,
+    AdminSandboxBalancePatchIn,
+    AdminTradeLogOut,
+    AdminUser360Out,
+    AdminUserRolePatchIn,
+    AdminUsersListOut,
+    AdminUserStatusPatchIn,
+    AdminUserSummaryOut,
 )
 from app.schemas.auth import AuthSessionOut
 from app.services.audit_service import extract_client_ip, record_audit_event
@@ -460,558 +473,6 @@ async def create_admin_deriv_app(
     await db.refresh(row)
     return _to_deriv_app_out(row)
 
-
-# ---------------------------------------------------------------------------
-# Phase AB2: Bot Catalog CMS, DB-Backed Store Presets & Copy-Trading Admin
-# ---------------------------------------------------------------------------
-
-REMOVED_BOT_ROUTES = {f"/bots/{slug}" for slug in REMOVED_BOT_SLUGS}
-
-
-async def _validate_active_bot_route(db: AsyncSession, route: str) -> str:
-    clean_route = route.strip()
-    if clean_route in REMOVED_BOT_ROUTES:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Legacy removed route '{clean_route}' cannot be referenced",
-        )
-    catalog_row = (
-        await db.execute(
-            select(BotCatalogItem).where(
-                BotCatalogItem.route == clean_route,
-                BotCatalogItem.is_enabled.is_(True),
-            )
-        )
-    ).scalar_one_or_none()
-    if not catalog_row:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"bot_route '{clean_route}' does not match an enabled catalog bot",
-        )
-    return clean_route
-
-
-def _to_copy_strategy_out(
-    strategy: CopyStrategy,
-    subs: List[CopySubscription],
-) -> AdminCopyStrategyOut:
-    total_subs = len(subs)
-    active_subs = sum(1 for s in subs if s.status == "active")
-    return AdminCopyStrategyOut(
-        id=strategy.id,
-        slug=strategy.slug,
-        name=strategy.name,
-        description=strategy.description,
-        risk_level=strategy.risk_level,
-        win_rate=strategy.win_rate,
-        total_pnl=strategy.total_pnl,
-        drawdown=strategy.drawdown,
-        is_featured=strategy.is_featured,
-        is_active=strategy.is_active,
-        subscribers_count=total_subs,
-        active_subscribers_count=active_subs,
-        sparkline=SPARKLINES.get(strategy.slug, [100, 105, 110, 114, 120]),
-    )
-
-
-@router.get("/catalog", response_model=List[AdminBotCatalogOut])
-async def list_admin_bot_catalog(
-    _: User = Depends(require_admin_user),
-    db: AsyncSession = Depends(get_db),
-) -> List[AdminBotCatalogOut]:
-    """Return all catalog bots including disabled rows for CMS management."""
-    rows = (
-        await db.execute(
-            select(BotCatalogItem).order_by(BotCatalogItem.sort_order.asc(), BotCatalogItem.id.asc())
-        )
-    ).scalars().all()
-    return [AdminBotCatalogOut.model_validate(row) for row in rows]
-
-
-@router.post("/catalog/reorder", response_model=List[AdminBotCatalogOut])
-async def reorder_admin_bot_catalog(
-    body: AdminBotCatalogReorderIn,
-    request: Request,
-    admin: User = Depends(require_admin_user),
-    db: AsyncSession = Depends(get_db),
-) -> List[AdminBotCatalogOut]:
-    """Persist display sort_order for catalog bots; rejects retired slugs and duplicates."""
-    seen: set[str] = set()
-    cleaned_slugs: list[str] = []
-    for raw_slug in body.slugs:
-        slug = raw_slug.strip().lower()
-        if slug in REMOVED_BOT_SLUGS:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Legacy bot '{slug}' is retired and cannot be ordered",
-            )
-        if slug in seen:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Duplicate slug '{slug}' in reorder payload",
-            )
-        seen.add(slug)
-        cleaned_slugs.append(slug)
-
-    rows = (
-        await db.execute(
-            select(BotCatalogItem).order_by(BotCatalogItem.sort_order.asc(), BotCatalogItem.id.asc())
-        )
-    ).scalars().all()
-    by_slug = {r.slug: r for r in rows}
-
-    missing = [s for s in cleaned_slugs if s not in by_slug]
-    if missing:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Unknown catalog slug(s): {', '.join(missing)}",
-        )
-
-    order_idx = 1
-    for slug in cleaned_slugs:
-        by_slug[slug].sort_order = order_idx
-        order_idx += 1
-    for row in rows:
-        if row.slug not in seen:
-            row.sort_order = order_idx
-            order_idx += 1
-
-    await record_audit_event(
-        db,
-        user_id=admin.id,
-        action="admin_reorder_catalog",
-        resource_type="bot_catalog",
-        resource_id=",".join(cleaned_slugs[:5]),
-        ip_address=extract_client_ip(request),
-        detail={"slugs": cleaned_slugs},
-    )
-    await db.commit()
-
-    refreshed = (
-        await db.execute(
-            select(BotCatalogItem).order_by(BotCatalogItem.sort_order.asc(), BotCatalogItem.id.asc())
-        )
-    ).scalars().all()
-    return [AdminBotCatalogOut.model_validate(row) for row in refreshed]
-
-
-@router.put("/catalog/{slug}", response_model=AdminBotCatalogOut)
-async def update_admin_bot_catalog_item(
-    slug: str,
-    body: AdminBotCatalogUpdateIn,
-    request: Request,
-    admin: User = Depends(require_admin_user),
-    db: AsyncSession = Depends(get_db),
-) -> AdminBotCatalogOut:
-    """Update bot catalog metadata or visibility; blocks re-enabling legacy removed slugs."""
-    clean_slug = slug.strip().lower()
-    if clean_slug in REMOVED_BOT_SLUGS:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Legacy bot '{clean_slug}' has been permanently removed and cannot be re-enabled",
-        )
-
-    row = (
-        await db.execute(select(BotCatalogItem).where(BotCatalogItem.slug == clean_slug))
-    ).scalar_one_or_none()
-    if not row:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Catalog bot not found")
-
-    if body.name is not None:
-        row.name = body.name.strip()
-    if body.tagline is not None:
-        row.tagline = body.tagline.strip()
-    if "badge" in body.model_fields_set:
-        row.badge = body.badge.strip() if body.badge and body.badge.strip() else None
-    if body.risk_level is not None:
-        row.risk_level = body.risk_level
-    if body.sort_order is not None:
-        row.sort_order = body.sort_order
-    if body.is_enabled is not None:
-        row.is_enabled = body.is_enabled
-
-    await record_audit_event(
-        db,
-        user_id=admin.id,
-        action="admin_update_catalog",
-        resource_type="bot_catalog",
-        resource_id=row.slug,
-        ip_address=extract_client_ip(request),
-        detail={
-            "name": row.name,
-            "badge": row.badge,
-            "risk_level": row.risk_level,
-            "sort_order": row.sort_order,
-            "is_enabled": row.is_enabled,
-        },
-    )
-    await db.commit()
-    await db.refresh(row)
-    return AdminBotCatalogOut.model_validate(row)
-
-
-@router.get("/presets", response_model=List[AdminBotPresetOut])
-async def list_admin_presets(
-    _: User = Depends(require_admin_user),
-    db: AsyncSession = Depends(get_db),
-) -> List[AdminBotPresetOut]:
-    rows = (await db.execute(select(BotPreset).order_by(BotPreset.id.asc()))).scalars().all()
-    return [AdminBotPresetOut.model_validate(row) for row in rows]
-
-
-@router.post("/presets", response_model=AdminBotPresetOut, status_code=status.HTTP_201_CREATED)
-async def create_admin_preset(
-    body: AdminBotPresetCreateIn,
-    request: Request,
-    admin: User = Depends(require_admin_user),
-    db: AsyncSession = Depends(get_db),
-) -> AdminBotPresetOut:
-    existing = (
-        await db.execute(select(BotPreset).where(BotPreset.slug == body.slug))
-    ).scalar_one_or_none()
-    if existing:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"Preset '{body.slug}' already exists",
-        )
-
-    valid_route = await _validate_active_bot_route(db, body.bot_route)
-    row = BotPreset(
-        slug=body.slug,
-        name=body.name.strip(),
-        tier=body.tier,
-        category=body.category.strip(),
-        market=body.market.strip(),
-        contract_type=body.contract_type.strip(),
-        strategy=body.strategy.strip(),
-        stake=round(float(body.stake), 2),
-        take_profit=round(float(body.take_profit), 2),
-        stop_loss=round(float(body.stop_loss), 2),
-        multiplier=round(float(body.multiplier), 2),
-        max_steps=body.max_steps,
-        barrier=body.barrier.strip() if body.barrier and body.barrier.strip() else None,
-        description=body.description.strip(),
-        bot_route=valid_route,
-        is_active=body.is_active,
-    )
-    db.add(row)
-    await db.flush()
-    await record_audit_event(
-        db,
-        user_id=admin.id,
-        action="admin_create_preset",
-        resource_type="bot_preset",
-        resource_id=row.slug,
-        ip_address=extract_client_ip(request),
-        detail={"bot_route": row.bot_route, "stake": row.stake, "tier": row.tier},
-    )
-    await db.commit()
-    await db.refresh(row)
-    return AdminBotPresetOut.model_validate(row)
-
-
-@router.put("/presets/{slug}", response_model=AdminBotPresetOut)
-async def update_admin_preset(
-    slug: str,
-    body: AdminBotPresetUpdateIn,
-    request: Request,
-    admin: User = Depends(require_admin_user),
-    db: AsyncSession = Depends(get_db),
-) -> AdminBotPresetOut:
-    row = (
-        await db.execute(select(BotPreset).where(BotPreset.slug == slug.strip().lower()))
-    ).scalar_one_or_none()
-    if not row:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Preset not found")
-
-    if body.bot_route is not None:
-        row.bot_route = await _validate_active_bot_route(db, body.bot_route)
-    if body.name is not None:
-        row.name = body.name.strip()
-    if body.tier is not None:
-        row.tier = body.tier
-    if body.category is not None:
-        row.category = body.category.strip()
-    if body.market is not None:
-        row.market = body.market.strip()
-    if body.contract_type is not None:
-        row.contract_type = body.contract_type.strip()
-    if body.strategy is not None:
-        row.strategy = body.strategy.strip()
-    if body.stake is not None:
-        row.stake = round(float(body.stake), 2)
-    if body.take_profit is not None:
-        row.take_profit = round(float(body.take_profit), 2)
-    if body.stop_loss is not None:
-        row.stop_loss = round(float(body.stop_loss), 2)
-    if body.multiplier is not None:
-        row.multiplier = round(float(body.multiplier), 2)
-    if body.max_steps is not None:
-        row.max_steps = body.max_steps
-    if "barrier" in body.model_fields_set:
-        row.barrier = body.barrier.strip() if body.barrier and body.barrier.strip() else None
-    if body.description is not None:
-        row.description = body.description.strip()
-    if body.is_active is not None:
-        row.is_active = body.is_active
-
-    await record_audit_event(
-        db,
-        user_id=admin.id,
-        action="admin_update_preset",
-        resource_type="bot_preset",
-        resource_id=row.slug,
-        ip_address=extract_client_ip(request),
-        detail={"bot_route": row.bot_route, "stake": row.stake, "is_active": row.is_active},
-    )
-    await db.commit()
-    await db.refresh(row)
-    return AdminBotPresetOut.model_validate(row)
-
-
-@router.delete("/presets/{slug}")
-async def delete_admin_preset(
-    slug: str,
-    request: Request,
-    admin: User = Depends(require_admin_user),
-    db: AsyncSession = Depends(get_db),
-) -> dict:
-    row = (
-        await db.execute(select(BotPreset).where(BotPreset.slug == slug.strip().lower()))
-    ).scalar_one_or_none()
-    if not row:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Preset not found")
-
-    await record_audit_event(
-        db,
-        user_id=admin.id,
-        action="admin_delete_preset",
-        resource_type="bot_preset",
-        resource_id=row.slug,
-        ip_address=extract_client_ip(request),
-        detail={"name": row.name},
-    )
-    await db.delete(row)
-    await db.commit()
-    return {"status": "deleted", "slug": row.slug}
-
-
-@router.get("/copy-strategies", response_model=List[AdminCopyStrategyOut])
-async def list_admin_copy_strategies(
-    _: User = Depends(require_admin_user),
-    db: AsyncSession = Depends(get_db),
-) -> List[AdminCopyStrategyOut]:
-    strategies = (
-        await db.execute(
-            select(CopyStrategy).order_by(CopyStrategy.is_featured.desc(), CopyStrategy.id.asc())
-        )
-    ).scalars().all()
-    subs = (await db.execute(select(CopySubscription))).scalars().all()
-    subs_by_strategy: dict[int, List[CopySubscription]] = defaultdict(list)
-    for sub in subs:
-        subs_by_strategy[sub.strategy_id].append(sub)
-
-    return [_to_copy_strategy_out(s, subs_by_strategy[s.id]) for s in strategies]
-
-
-@router.post("/copy-strategies", response_model=AdminCopyStrategyOut, status_code=status.HTTP_201_CREATED)
-async def create_admin_copy_strategy(
-    body: AdminCopyStrategyCreateIn,
-    request: Request,
-    admin: User = Depends(require_admin_user),
-    db: AsyncSession = Depends(get_db),
-) -> AdminCopyStrategyOut:
-    existing = (
-        await db.execute(select(CopyStrategy).where(CopyStrategy.slug == body.slug))
-    ).scalar_one_or_none()
-    if existing:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"Copy strategy '{body.slug}' already exists",
-        )
-
-    row = CopyStrategy(
-        slug=body.slug,
-        name=body.name.strip(),
-        description=body.description.strip(),
-        risk_level=body.risk_level,
-        win_rate=round(float(body.win_rate), 1),
-        total_pnl=round(float(body.total_pnl), 2),
-        drawdown=round(float(body.drawdown), 1),
-        is_featured=body.is_featured,
-        is_active=body.is_active,
-    )
-    db.add(row)
-    await db.flush()
-    await record_audit_event(
-        db,
-        user_id=admin.id,
-        action="admin_create_copy_strategy",
-        resource_type="copy_strategy",
-        resource_id=row.slug,
-        ip_address=extract_client_ip(request),
-        detail={"name": row.name, "risk_level": row.risk_level, "is_featured": row.is_featured},
-    )
-    await db.commit()
-    await db.refresh(row)
-    return _to_copy_strategy_out(row, [])
-
-
-@router.put("/copy-strategies/{slug}", response_model=AdminCopyStrategyOut)
-async def update_admin_copy_strategy(
-    slug: str,
-    body: AdminCopyStrategyUpdateIn,
-    request: Request,
-    admin: User = Depends(require_admin_user),
-    db: AsyncSession = Depends(get_db),
-) -> AdminCopyStrategyOut:
-    row = (
-        await db.execute(select(CopyStrategy).where(CopyStrategy.slug == slug.strip().lower()))
-    ).scalar_one_or_none()
-    if not row:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Copy strategy not found")
-
-    if body.name is not None:
-        row.name = body.name.strip()
-    if body.description is not None:
-        row.description = body.description.strip()
-    if body.risk_level is not None:
-        row.risk_level = body.risk_level
-    if body.win_rate is not None:
-        row.win_rate = round(float(body.win_rate), 1)
-    if body.total_pnl is not None:
-        row.total_pnl = round(float(body.total_pnl), 2)
-    if body.drawdown is not None:
-        row.drawdown = round(float(body.drawdown), 1)
-    if body.is_featured is not None:
-        row.is_featured = body.is_featured
-    if body.is_active is not None:
-        row.is_active = body.is_active
-
-    await record_audit_event(
-        db,
-        user_id=admin.id,
-        action="admin_update_copy_strategy",
-        resource_type="copy_strategy",
-        resource_id=row.slug,
-        ip_address=extract_client_ip(request),
-        detail={
-            "is_featured": row.is_featured,
-            "is_active": row.is_active,
-            "risk_level": row.risk_level,
-        },
-    )
-    await db.commit()
-    await db.refresh(row)
-    subs = (
-        await db.execute(select(CopySubscription).where(CopySubscription.strategy_id == row.id))
-    ).scalars().all()
-    return _to_copy_strategy_out(row, list(subs))
-
-
-@router.get("/copy-subscriptions", response_model=List[AdminCopySubscriptionOut])
-async def list_admin_copy_subscriptions(
-    status_filter: Optional[str] = Query(default=None, alias="status"),
-    strategy_id: Optional[int] = Query(default=None),
-    user_id: Optional[int] = Query(default=None),
-    _: User = Depends(require_admin_user),
-    db: AsyncSession = Depends(get_db),
-) -> List[AdminCopySubscriptionOut]:
-    """List cross-user copy trading subscriptions with owner & strategy metadata."""
-    stmt = select(CopySubscription).order_by(CopySubscription.id.desc())
-    if status_filter:
-        stmt = stmt.where(CopySubscription.status == status_filter.strip())
-    if strategy_id is not None:
-        stmt = stmt.where(CopySubscription.strategy_id == strategy_id)
-    if user_id is not None:
-        stmt = stmt.where(CopySubscription.user_id == user_id)
-
-    subs = (await db.execute(stmt)).scalars().all()
-    strategies = {s.id: s for s in (await db.execute(select(CopyStrategy))).scalars().all()}
-    users = {u.id: u for u in (await db.execute(select(User))).scalars().all()}
-
-    out: List[AdminCopySubscriptionOut] = []
-    for sub in subs:
-        strat = strategies.get(sub.strategy_id)
-        owner = users.get(sub.user_id)
-        out.append(
-            AdminCopySubscriptionOut(
-                id=sub.id,
-                user_id=sub.user_id,
-                user_display_name=owner.display_name if owner else None,
-                user_deriv_id=owner.deriv_user_id if owner else None,
-                strategy_id=sub.strategy_id,
-                strategy_slug=strat.slug if strat else "unknown",
-                strategy_name=strat.name if strat else "Strategy",
-                account_login_id=sub.account_login_id,
-                stake_override=sub.stake_override,
-                take_profit=sub.take_profit,
-                stop_loss=sub.stop_loss,
-                status=sub.status,
-                net_pnl=sub.net_pnl,
-            )
-        )
-    return out
-
-
-@router.post("/copy-subscriptions/{sub_id}/toggle", response_model=AdminCopySubscriptionOut)
-async def admin_toggle_copy_subscription(
-    sub_id: int,
-    request: Request,
-    body: Optional[AdminActionReasonIn] = Body(default=None),
-    admin: User = Depends(require_admin_user),
-    db: AsyncSession = Depends(get_db),
-) -> AdminCopySubscriptionOut:
-    """Admin override to pause or reactivate any user's copy-trading subscription."""
-    sub = (
-        await db.execute(select(CopySubscription).where(CopySubscription.id == sub_id))
-    ).scalar_one_or_none()
-    if not sub:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subscription not found")
-
-    prev_status = sub.status
-    if sub.status in ("paused_tp", "paused_sl"):
-        sub.net_pnl = 0.0
-    sub.status = "paused" if sub.status == "active" else "active"
-
-    reason = body.reason.strip() if body and body.reason and body.reason.strip() else "admin_override"
-    await record_audit_event(
-        db,
-        user_id=admin.id,
-        action="admin_toggle_copy_subscription",
-        resource_type="copy_subscription",
-        resource_id=str(sub.id),
-        account_login_id=sub.account_login_id,
-        ip_address=extract_client_ip(request),
-        detail={
-            "target_user_id": sub.user_id,
-            "previous_status": prev_status,
-            "status": sub.status,
-            "reason": reason,
-        },
-    )
-    await db.commit()
-    await db.refresh(sub)
-
-    strat = (
-        await db.execute(select(CopyStrategy).where(CopyStrategy.id == sub.strategy_id))
-    ).scalar_one_or_none()
-    owner = (await db.execute(select(User).where(User.id == sub.user_id))).scalar_one_or_none()
-    return AdminCopySubscriptionOut(
-        id=sub.id,
-        user_id=sub.user_id,
-        user_display_name=owner.display_name if owner else None,
-        user_deriv_id=owner.deriv_user_id if owner else None,
-        strategy_id=sub.strategy_id,
-        strategy_slug=strat.slug if strat else "unknown",
-        strategy_name=strat.name if strat else "Strategy",
-        account_login_id=sub.account_login_id,
-        stake_override=sub.stake_override,
-        take_profit=sub.take_profit,
-        stop_loss=sub.stop_loss,
-        status=sub.status,
-        net_pnl=sub.net_pnl,
-    )
 
 
 @router.put("/deriv-apps/{app_key}", response_model=AdminDerivAppOut)
@@ -1620,3 +1081,414 @@ async def admin_toggle_copy_subscription(
         status=sub.status,
         net_pnl=sub.net_pnl,
     )
+
+
+# ---------------------------------------------------------------------------
+# Phase AB3: Traders Directory, 360° Inspector & Account Moderation APIs
+# ---------------------------------------------------------------------------
+
+
+def _mask_login_id(login_id: str) -> str:
+    clean = login_id.strip()
+    if len(clean) <= 5:
+        return f"{clean[:2]}•••"
+    return f"{clean[:4]}••••{clean[-3:]}"
+
+
+def _to_admin_account_out(acc: DerivAccount) -> AdminDerivAccountOut:
+    return AdminDerivAccountOut(
+        login_id=acc.login_id,
+        masked_login_id=_mask_login_id(acc.login_id),
+        account_type=acc.account_type,
+        currency=acc.currency,
+        is_active=acc.is_active,
+        needs_reconnect=acc.needs_reconnect,
+        token_expires_at=acc.token_expires_at,
+        sandbox_balance=acc.sandbox_balance,
+        updated_at=acc.updated_at,
+    )
+
+
+def _to_admin_user_summary(
+    user: User,
+    running_sessions_count: int = 0,
+    trades_count: int = 0,
+    net_pnl: float = 0.0,
+    active_subscriptions_count: int = 0,
+) -> AdminUserSummaryOut:
+    accounts_out = [_to_admin_account_out(acc) for acc in user.accounts]
+    active_acc = next((a for a in accounts_out if a.is_active), None)
+    if active_acc is None and accounts_out:
+        active_acc = accounts_out[0]
+    return AdminUserSummaryOut(
+        id=user.id,
+        deriv_user_id=user.deriv_user_id,
+        email=user.email,
+        display_name=user.display_name,
+        role=user.role,
+        is_active=user.is_active,
+        created_at=user.created_at,
+        last_login_at=user.last_login_at,
+        needs_reconnect=any(a.needs_reconnect for a in accounts_out),
+        active_account=active_acc,
+        accounts=accounts_out,
+        running_sessions_count=running_sessions_count,
+        trades_count=trades_count,
+        net_pnl=round(net_pnl, 2),
+        active_subscriptions_count=active_subscriptions_count,
+    )
+
+
+def _to_admin_session_out(row: BotSession) -> AdminBotSessionOut:
+    base = _to_session_out(row)
+    return AdminBotSessionOut(
+        **base.model_dump(),
+        user_id=row.user_id,
+        bot_name=get_bot_display_name(row.bot_slug) or row.bot_slug.replace("-", " ").title(),
+    )
+
+
+def _to_admin_trade_out(row: TradeLog) -> AdminTradeLogOut:
+    base = _to_trade_out(row)
+    return AdminTradeLogOut(
+        **base.model_dump(),
+        user_id=row.user_id,
+        high_risk_flag=float(row.buy_price) >= 1000.0 or float(row.profit) <= -1000.0,
+    )
+
+
+@router.get("/users", response_model=AdminUsersListOut)
+async def list_admin_users(
+    search: Optional[str] = Query(default=None, max_length=120),
+    role: Optional[Literal["user", "admin"]] = Query(default=None),
+    is_active: Optional[bool] = Query(default=None),
+    account_type: Optional[Literal["demo", "real"]] = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    _: User = Depends(require_admin_user),
+    db: AsyncSession = Depends(get_db),
+) -> AdminUsersListOut:
+    """Search, filter, and paginate platform users with masked Deriv account badges."""
+    stmt = select(User).options(selectinload(User.accounts)).order_by(User.id.asc())
+    if role is not None:
+        stmt = stmt.where(User.role == role)
+    if is_active is not None:
+        stmt = stmt.where(User.is_active.is_(is_active))
+
+    all_users = (await db.execute(stmt)).scalars().all()
+    q = search.strip().lower() if search and search.strip() else None
+
+    filtered: List[User] = []
+    for u in all_users:
+        if account_type is not None and not any(a.account_type == account_type for a in u.accounts):
+            continue
+        if q:
+            matches_user = (
+                q in (u.deriv_user_id or "").lower()
+                or q in (u.email or "").lower()
+                or q in (u.display_name or "").lower()
+                or any(q in (a.login_id or "").lower() for a in u.accounts)
+            )
+            if not matches_user:
+                continue
+        filtered.append(u)
+
+    total = len(filtered)
+    page_users = filtered[offset : offset + limit]
+    page_ids = {u.id for u in page_users}
+
+    running_counts: dict[int, int] = defaultdict(int)
+    trade_counts: dict[int, int] = defaultdict(int)
+    net_pnls: dict[int, float] = defaultdict(float)
+    sub_counts: dict[int, int] = defaultdict(int)
+
+    if page_ids:
+        for s in (
+            await db.execute(
+                select(BotSession).where(
+                    BotSession.user_id.in_(page_ids),
+                    BotSession.status.in_(["running", "paused"]),
+                )
+            )
+        ).scalars().all():
+            running_counts[s.user_id] += 1
+
+        for t in (
+            await db.execute(select(TradeLog).where(TradeLog.user_id.in_(page_ids)))
+        ).scalars().all():
+            trade_counts[t.user_id] += 1
+            net_pnls[t.user_id] += float(t.profit)
+
+        for sub in (
+            await db.execute(
+                select(CopySubscription).where(
+                    CopySubscription.user_id.in_(page_ids),
+                    CopySubscription.status == "active",
+                )
+            )
+        ).scalars().all():
+            sub_counts[sub.user_id] += 1
+
+    items = [
+        _to_admin_user_summary(
+            u,
+            running_sessions_count=running_counts[u.id],
+            trades_count=trade_counts[u.id],
+            net_pnl=net_pnls[u.id],
+            active_subscriptions_count=sub_counts[u.id],
+        )
+        for u in page_users
+    ]
+    return AdminUsersListOut(items=items, total=total, limit=limit, offset=offset)
+
+
+@router.get("/users/{user_id}", response_model=AdminUser360Out)
+async def get_admin_user_360(
+    user_id: int,
+    _: User = Depends(require_admin_user),
+    db: AsyncSession = Depends(get_db),
+) -> AdminUser360Out:
+    """Return full 360-degree profile for a user: accounts, sessions, trades, subscriptions, and audit logs."""
+    user = (
+        await db.execute(
+            select(User).options(selectinload(User.accounts)).where(User.id == user_id)
+        )
+    ).scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+
+    sessions = (
+        await db.execute(
+            select(BotSession)
+            .where(BotSession.user_id == user.id)
+            .order_by(BotSession.id.desc())
+            .limit(50)
+        )
+    ).scalars().all()
+    trades = (
+        await db.execute(
+            select(TradeLog)
+            .where(TradeLog.user_id == user.id)
+            .order_by(TradeLog.id.desc())
+            .limit(100)
+        )
+    ).scalars().all()
+    subs = (
+        await db.execute(
+            select(CopySubscription)
+            .where(CopySubscription.user_id == user.id)
+            .order_by(CopySubscription.id.desc())
+        )
+    ).scalars().all()
+    strategies = {s.id: s for s in (await db.execute(select(CopyStrategy))).scalars().all()}
+    audits = (
+        await db.execute(
+            select(AuditLog)
+            .where(AuditLog.user_id == user.id)
+            .order_by(AuditLog.id.desc())
+            .limit(100)
+        )
+    ).scalars().all()
+
+    running_count = sum(1 for s in sessions if s.status in {"running", "paused"})
+    active_sub_count = sum(1 for sub in subs if sub.status == "active")
+    net_pnl = sum(float(t.profit) for t in trades)
+
+    summary = _to_admin_user_summary(
+        user,
+        running_sessions_count=running_count,
+        trades_count=len(trades),
+        net_pnl=net_pnl,
+        active_subscriptions_count=active_sub_count,
+    )
+    subs_out = [
+        AdminCopySubscriptionOut(
+            id=sub.id,
+            user_id=sub.user_id,
+            user_display_name=user.display_name,
+            user_deriv_id=user.deriv_user_id,
+            strategy_id=sub.strategy_id,
+            strategy_slug=strategies[sub.strategy_id].slug if sub.strategy_id in strategies else "unknown",
+            strategy_name=strategies[sub.strategy_id].name if sub.strategy_id in strategies else "Strategy",
+            account_login_id=sub.account_login_id,
+            stake_override=sub.stake_override,
+            take_profit=sub.take_profit,
+            stop_loss=sub.stop_loss,
+            status=sub.status,
+            net_pnl=sub.net_pnl,
+        )
+        for sub in subs
+    ]
+
+    return AdminUser360Out(
+        user=summary,
+        accounts=summary.accounts,
+        sessions=[_to_admin_session_out(s) for s in sessions],
+        trades=[_to_admin_trade_out(t) for t in trades],
+        subscriptions=subs_out,
+        audit_logs=[AdminAuditLogOut.model_validate(a) for a in audits],
+    )
+
+
+@router.patch("/users/{user_id}/status", response_model=AdminUserSummaryOut)
+async def patch_admin_user_status(
+    user_id: int,
+    body: AdminUserStatusPatchIn,
+    request: Request,
+    admin: User = Depends(require_admin_user),
+    db: AsyncSession = Depends(get_db),
+) -> AdminUserSummaryOut:
+    """Suspend or reactivate a user account with mandatory audit reason; prevents self-suspension."""
+    if user_id == admin.id and not body.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Admins cannot suspend their own account",
+        )
+
+    user = (
+        await db.execute(
+            select(User).options(selectinload(User.accounts)).where(User.id == user_id)
+        )
+    ).scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+
+    prev_active = user.is_active
+    user.is_active = body.is_active
+    await record_audit_event(
+        db,
+        user_id=admin.id,
+        action="admin_suspend_user" if not body.is_active else "admin_reactivate_user",
+        resource_type="user",
+        resource_id=str(user.id),
+        ip_address=extract_client_ip(request),
+        detail={
+            "target_user_id": user.id,
+            "previous_is_active": prev_active,
+            "is_active": user.is_active,
+            "reason": body.reason.strip(),
+        },
+    )
+    await db.commit()
+    await db.refresh(user)
+    return _to_admin_user_summary(user)
+
+
+@router.patch("/users/{user_id}/role", response_model=AdminUserSummaryOut)
+async def patch_admin_user_role(
+    user_id: int,
+    body: AdminUserRolePatchIn,
+    request: Request,
+    admin: User = Depends(require_admin_user),
+    db: AsyncSession = Depends(get_db),
+) -> AdminUserSummaryOut:
+    """Promote or demote user role with mandatory audit reason; prevents admin self-demotion."""
+    if user_id == admin.id and body.role != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Admins cannot demote their own role",
+        )
+
+    user = (
+        await db.execute(
+            select(User).options(selectinload(User.accounts)).where(User.id == user_id)
+        )
+    ).scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+
+    prev_role = user.role
+    user.role = body.role
+    await record_audit_event(
+        db,
+        user_id=admin.id,
+        action="admin_change_user_role",
+        resource_type="user",
+        resource_id=str(user.id),
+        ip_address=extract_client_ip(request),
+        detail={
+            "target_user_id": user.id,
+            "previous_role": prev_role,
+            "role": user.role,
+            "reason": body.reason.strip(),
+        },
+    )
+    await db.commit()
+    await db.refresh(user)
+    return _to_admin_user_summary(user)
+
+
+@router.post("/accounts/{login_id}/force-reconnect", response_model=AdminDerivAccountOut)
+async def admin_force_account_reconnect(
+    login_id: str,
+    request: Request,
+    body: Optional[AdminActionReasonIn] = Body(default=None),
+    admin: User = Depends(require_admin_user),
+    db: AsyncSession = Depends(get_db),
+) -> AdminDerivAccountOut:
+    """Flag a linked Deriv account as needs_reconnect so the owner must re-authorize OAuth."""
+    acc = (
+        await db.execute(select(DerivAccount).where(DerivAccount.login_id == login_id.strip()))
+    ).scalar_one_or_none()
+    if not acc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Deriv account not found")
+
+    acc.needs_reconnect = True
+    reason = body.reason.strip() if body and body.reason and body.reason.strip() else "admin_forced_reconnect"
+    await record_audit_event(
+        db,
+        user_id=admin.id,
+        action="admin_force_reconnect_account",
+        resource_type="deriv_account",
+        resource_id=acc.login_id,
+        account_login_id=acc.login_id,
+        ip_address=extract_client_ip(request),
+        detail={"target_user_id": acc.user_id, "reason": reason},
+    )
+    await db.commit()
+    await db.refresh(acc)
+    return _to_admin_account_out(acc)
+
+
+@router.patch("/accounts/{login_id}/sandbox-balance", response_model=AdminDerivAccountOut)
+async def admin_patch_sandbox_balance(
+    login_id: str,
+    body: AdminSandboxBalancePatchIn,
+    request: Request,
+    admin: User = Depends(require_admin_user),
+    db: AsyncSession = Depends(get_db),
+) -> AdminDerivAccountOut:
+    """Reset or adjust virtual sandbox_balance ($0-$100,000); strictly rejects real accounts."""
+    acc = (
+        await db.execute(select(DerivAccount).where(DerivAccount.login_id == login_id.strip()))
+    ).scalar_one_or_none()
+    if not acc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Deriv account not found")
+
+    if acc.account_type != "demo":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Sandbox balance can only be modified on demo accounts",
+        )
+
+    prev_balance = acc.sandbox_balance
+    acc.sandbox_balance = round(float(body.sandbox_balance), 2)
+    reason = body.reason.strip() if body.reason and body.reason.strip() else "admin_sandbox_reset"
+    await record_audit_event(
+        db,
+        user_id=admin.id,
+        action="admin_set_sandbox_balance",
+        resource_type="deriv_account",
+        resource_id=acc.login_id,
+        account_login_id=acc.login_id,
+        ip_address=extract_client_ip(request),
+        detail={
+            "target_user_id": acc.user_id,
+            "previous_balance": prev_balance,
+            "sandbox_balance": acc.sandbox_balance,
+            "reason": reason,
+        },
+    )
+    await db.commit()
+    await db.refresh(acc)
+    return _to_admin_account_out(acc)

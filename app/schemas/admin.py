@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -283,3 +283,123 @@ class AdminCopySubscriptionOut(BaseModel):
     stop_loss: float
     status: str
     net_pnl: float
+
+
+class AdminDerivAccountOut(BaseModel):
+    login_id: str
+    masked_login_id: str
+    account_type: str
+    currency: str
+    is_active: bool
+    needs_reconnect: bool
+    token_expires_at: Optional[datetime] = None
+    sandbox_balance: Optional[float] = None
+    updated_at: Optional[datetime] = None
+
+
+class AdminUserSummaryOut(BaseModel):
+    id: int
+    deriv_user_id: str
+    email: Optional[str] = None
+    display_name: Optional[str] = None
+    role: str
+    is_active: bool
+    created_at: datetime
+    last_login_at: datetime
+    needs_reconnect: bool
+    active_account: Optional[AdminDerivAccountOut] = None
+    accounts: List[AdminDerivAccountOut] = []
+    running_sessions_count: int = 0
+    trades_count: int = 0
+    net_pnl: float = 0.0
+    active_subscriptions_count: int = 0
+
+
+class AdminUsersListOut(BaseModel):
+    items: List[AdminUserSummaryOut]
+    total: int
+    limit: int
+    offset: int
+
+
+class AdminAuditLogOut(BaseModel):
+    id: int
+    user_id: Optional[int] = None
+    action: str
+    resource_type: str
+    resource_id: Optional[str] = None
+    account_login_id: Optional[str] = None
+    ip_address: Optional[str] = None
+    detail_json: str
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class AdminBotSessionOut(BaseModel):
+    id: int
+    user_id: int
+    account_login_id: str
+    bot_slug: str
+    bot_name: Optional[str] = None
+    mode: str
+    market: str
+    status: str
+    stake: float
+    current_stake: Optional[float] = None
+    step: int = 0
+    cum_loss: float = 0.0
+    take_profit: float
+    stop_loss: float
+    net_pnl: float
+    trades_count: int
+    wins_count: int
+    started_at: datetime
+    ended_at: Optional[datetime] = None
+    config: Dict[str, Any] = {}
+
+
+class AdminTradeLogOut(BaseModel):
+    id: int
+    user_id: int
+    session_id: Optional[int] = None
+    bot_slug: Optional[str] = None
+    bot_name: Optional[str] = None
+    account_login_id: Optional[str] = None
+    deriv_contract_id: Optional[str] = None
+    market: str
+    contract_type: str
+    barrier: Optional[str] = None
+    duration: int
+    duration_unit: str
+    buy_price: float
+    payout: float
+    profit: float
+    status: str
+    executed_at: datetime
+    settled_at: Optional[datetime] = None
+    high_risk_flag: bool = False
+
+
+class AdminUser360Out(BaseModel):
+    user: AdminUserSummaryOut
+    accounts: List[AdminDerivAccountOut]
+    sessions: List[AdminBotSessionOut]
+    trades: List[AdminTradeLogOut]
+    subscriptions: List[AdminCopySubscriptionOut]
+    audit_logs: List[AdminAuditLogOut]
+
+
+class AdminUserStatusPatchIn(BaseModel):
+    is_active: bool
+    reason: str = Field(..., min_length=4, max_length=300)
+
+
+class AdminUserRolePatchIn(BaseModel):
+    role: Literal["user", "admin"]
+    reason: str = Field(..., min_length=4, max_length=300)
+
+
+class AdminSandboxBalancePatchIn(BaseModel):
+    sandbox_balance: float = Field(..., ge=0.0, le=100000.0)
+    reason: Optional[str] = Field(default=None, max_length=300)
